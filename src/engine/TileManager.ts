@@ -27,6 +27,9 @@ _terrainRay.far = TERRAIN_RAYCAST_HEIGHT * 2;
 const _terrainRayOrigin = new THREE.Vector3();
 const _terrainRayDir = new THREE.Vector3(0, -1, 0);
 const TILE_ENV_INTENSITY = 0.65;
+const DEV_TERRAIN_PROFILING = import.meta.env.DEV;
+const DEV_POST_FREEZE_SAMPLE_MS = 3_000;
+const DEV_FRAME_SAMPLE_LIMIT = 240;
 
 type TileMaterial = THREE.Material & {
   color?: THREE.Color;
@@ -59,6 +62,113 @@ type TileMaterial = THREE.Material & {
   isMeshStandardMaterial?: boolean;
   isMeshPhysicalMaterial?: boolean;
 };
+
+type TileUpdateInfo = {
+  numTilesLoaded: number;
+  numTilesRendered: number;
+  maxLOD: number;
+  percentageLoaded: number;
+};
+
+type FrameSampleSummary = {
+  samples: number;
+  medianMs: number;
+  p95Ms: number;
+};
+
+function summarizeFrameSamples(samples: number[]): FrameSampleSummary | null {
+  if (samples.length === 0) return null;
+
+  const sorted = [...samples].sort((a, b) => a - b);
+  const percentile = (value: number) => {
+    const index = Math.min(
+      sorted.length - 1,
+      Math.max(0, Math.ceil(sorted.length * value) - 1),
+    );
+    return Number(sorted[index].toFixed(2));
+  };
+
+  return {
+    samples: sorted.length,
+    medianMs: percentile(0.5),
+    p95Ms: percentile(0.95),
+  };
+}
+
+class TerrainLoadProfiler {
+  private startTime = 0;
+  private freezeTimeMs: number | null = null;
+  private loadingFrames: number[] = [];
+  private frozenFrames: number[] = [];
+  private latestStats: TileUpdateInfo | null = null;
+  private postFreezeLogged = false;
+
+  begin() {
+    if (!DEV_TERRAIN_PROFILING) return;
+    this.startTime = performance.now();
+    this.freezeTimeMs = null;
+    this.loadingFrames = [];
+    this.frozenFrames = [];
+    this.latestStats = null;
+    this.postFreezeLogged = false;
+  }
+
+  updateStats(info?: TileUpdateInfo) {
+    if (!DEV_TERRAIN_PROFILING || !info) return;
+    this.latestStats = {
+      numTilesLoaded: info.numTilesLoaded,
+      numTilesRendered: info.numTilesRendered,
+      maxLOD: info.maxLOD,
+      percentageLoaded: info.percentageLoaded,
+    };
+  }
+
+  sampleFrame(deltaMs: number, phase: TerrainLoadPhase) {
+    if (!DEV_TERRAIN_PROFILING || this.startTime === 0) return;
+
+    if (phase === "loading") {
+      if (this.loadingFrames.length < DEV_FRAME_SAMPLE_LIMIT) {
+        this.loadingFrames.push(deltaMs);
+      }
+      return;
+    }
+
+    if (
+      phase !== "frozen" ||
+      this.freezeTimeMs === null ||
+      this.postFreezeLogged
+    ) {
+      return;
+    }
+
+    if (this.frozenFrames.length < DEV_FRAME_SAMPLE_LIMIT) {
+      this.frozenFrames.push(deltaMs);
+    }
+
+    const elapsedSinceFreeze = performance.now() - (this.startTime + this.freezeTimeMs);
+    if (elapsedSinceFreeze < DEV_POST_FREEZE_SAMPLE_MS) return;
+
+    console.info("[terrain-profiler] post-freeze", {
+      freezeTimeMs: Number(this.freezeTimeMs.toFixed(1)),
+      frameTime: summarizeFrameSamples(this.frozenFrames),
+      ...this.latestStats,
+    });
+    this.postFreezeLogged = true;
+  }
+
+  markFrozen() {
+    if (!DEV_TERRAIN_PROFILING || this.startTime === 0 || this.freezeTimeMs !== null) {
+      return;
+    }
+
+    this.freezeTimeMs = performance.now() - this.startTime;
+    console.info("[terrain-profiler] freeze", {
+      freezeTimeMs: Number(this.freezeTimeMs.toFixed(1)),
+      frameTime: summarizeFrameSamples(this.loadingFrames),
+      ...this.latestStats,
+    });
+  }
+}
 
 function normalizeTileMaterial(material: TileMaterial) {
   if (material.isMeshStandardMaterial || material.isMeshPhysicalMaterial) {
@@ -152,6 +262,7 @@ type TileManagerOptions = {
  */
 export class TileManager extends EventTarget {
   private opts: TileManagerOptions;
+  private terrainProfiler = DEV_TERRAIN_PROFILING ? new TerrainLoadProfiler() : null;
 
   tiles: OGC3DTile | null = null;
   loader: TileLoader | null = null;
@@ -234,6 +345,7 @@ export class TileManager extends EventTarget {
       STATIC_LOAD_RADIUS,
       [...STATIC_QUALITY_PROFILE],
     );
+    this.terrainProfiler?.begin();
 
     // Reset stability tracking
     this.stableTimestamp = performance.now();
@@ -253,8 +365,12 @@ export class TileManager extends EventTarget {
     this.tiles?.setGeometricErrorMultiplier(multiplier);
   }
 
+  sampleFrameTime(deltaMs: number) {
+    this.terrainProfiler?.sampleFrame(deltaMs, this.phase);
+  }
+
   refreshMaterialLighting() {
-    this.tiles?.traverse((child) => {
+    this.tiles?.traverse((child: THREE.Object3D) => {
       const mesh = child as THREE.Mesh & {
         material?: THREE.Material | THREE.Material[];
       };
@@ -284,6 +400,7 @@ export class TileManager extends EventTarget {
 
     if (phase === "streaming") {
       const info = tiles.update(tileCamera);
+      this.terrainProfiler?.updateStats(info);
       const now = performance.now();
       if (now - this.infoThrottleRef > 250) {
         this.infoThrottleRef = now;
@@ -306,6 +423,7 @@ export class TileManager extends EventTarget {
       }
     } else if (phase === "loading") {
       const info = tiles.update(tileCamera);
+      this.terrainProfiler?.updateStats(info);
       const nowMs = performance.now();
       const loaded = info?.numTilesLoaded ?? 0;
       const pct = info?.percentageLoaded ?? 0;
@@ -320,9 +438,14 @@ export class TileManager extends EventTarget {
         this.stableTimestamp = nowMs;
       } else if (this.stableTimestamp !== null) {
         const stableSec = (nowMs - this.stableTimestamp) / 1000;
-        if (stableSec >= STATIC_LOAD_STABLE_SECONDS && loaded > 0) {
+        if (
+          stableSec >= STATIC_LOAD_STABLE_SECONDS &&
+          loaded > 0 &&
+          pct >= 0.98
+        ) {
           tiles.freeze();
           this.phase = "frozen";
+          this.terrainProfiler?.markFrozen();
           onLoadPhaseChange("frozen");
           onLoadProgressChange(100);
 

@@ -1,41 +1,74 @@
 import * as THREE from "three";
+import { N8AOPostPass } from "n8ao";
+import {
+  BloomEffect,
+  EffectComposer,
+  EffectPass,
+  FXAAEffect,
+  RenderPass,
+  ToneMappingEffect,
+  ToneMappingMode,
+} from "postprocessing";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { EXRLoader } from "three/examples/jsm/loaders/EXRLoader.js";
-import { EffectComposer } from "three/examples/jsm/postprocessing/EffectComposer.js";
-import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
-import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
-import { SSAOPass } from "three/examples/jsm/postprocessing/SSAOPass.js";
 
 import {
+  DEFAULT_BLOOM_INTENSITY,
+  DEFAULT_FOG_COLOR,
+  DEFAULT_FOG_FAR,
+  DEFAULT_FOG_NEAR,
+  DEFAULT_HDRI_BACKGROUND,
   DEFAULT_HDRI_BLUR,
   DEFAULT_HDRI_INTENSITY,
+  DEFAULT_HDRI_ROTATION,
   DEFAULT_HEIGHT,
+  DEFAULT_SCENE_BACKGROUND_COLOR,
+  DEFAULT_SUN_ROTATION,
   DEFAULT_TONE_MAPPING_EXPOSURE,
   MIN_CAMERA_ABOVE_TERRAIN,
   ORTHO_CAMERA_HEIGHT,
   RAYCASTER_FAR,
 } from "@/constants";
 import { disposeObjectContent } from "@/lib/scene";
-import { getMaterialSlotIdFromIntersection } from "@/lib/materials";
-import type { EditorPhase, GizmoAction, SavedScene } from "@/types";
-
-import { createGrassTexture } from "@/lib/textures";
+import type {
+  EditorPhase,
+  GizmoAction,
+  RenderFeatureSettings,
+  SavedScene,
+} from "@/types";
 
 import { CameraManager } from "./CameraManager";
 import { GizmoTool } from "./GizmoTool";
-import { PolygonTool, type PolygonToolConfig } from "./PolygonTool";
-import { TerrainMaskSystem } from "./TerrainMaskSystem";
 import { TileManager, getTerrainHeightAt } from "./TileManager";
 import { PlacementControls } from "./PlacementControls";
 
 // ── Shared raycaster (module-level, never GC'd) ───────────────────────────
 const _sharedRaycaster = new THREE.Raycaster();
+const LOWER_HEMISPHERE_COLOR = "#9ca0a5";
+const LOWER_HEMISPHERE_RADIUS = 50_000;
+const DEFAULT_RENDER_FEATURE_SETTINGS: RenderFeatureSettings = {
+  ambientOcclusionEnabled: false,
+  bloomEnabled: true,
+  toneMappingEnabled: true,
+  antialiasEnabled: true,
+  shadowsEnabled: true,
+  autoShadowFramingEnabled: true,
+};
 
 type HdriSettings = {
   enabled: boolean;
   background: boolean;
+  backgroundColor: string;
   intensity: number;
   blur: number;
+  rotation: number;
+};
+
+type FogSettings = {
+  enabled: boolean;
+  color: string;
+  near: number;
+  far: number;
 };
 
 export type SceneEngineOptions = {
@@ -54,16 +87,13 @@ export type SceneEngineOptions = {
   onEngineReady?: () => void;
   /** Called when the model position changes (e.g. from TransformControls drag). */
   onModelPositionChange?: (y: number) => void;
-  /** Called when the user clicks a material-bearing surface on the model. */
-  onModelSurfacePick?: (slotId: string | null) => void;
 };
 
 export type SceneEngineState = {
   editorPhase: EditorPhase;
   gizmoHoverType: GizmoAction;
   flyActive: boolean;
-  polygonClosed: boolean;
-  polygonVertexCount: number;
+  fps: number;
 };
 
 /**
@@ -81,27 +111,49 @@ export class SceneEngine {
   readonly renderer: THREE.WebGLRenderer;
   private composer: EffectComposer;
   private renderPass: RenderPass;
-  private ssaoPass: SSAOPass;
+  private n8aoPass: N8AOPostPass;
+  private bloomEffect: BloomEffect;
+  private bloomPass: EffectPass;
+  private toneMappingPass: EffectPass;
+  private antialiasPass: EffectPass;
+  private toneMappingEffect: ToneMappingEffect;
   private sunLight: THREE.DirectionalLight;
   private envTexture: THREE.Texture | null = null;
   private cleanupUrls: string[] = [];
   private frameId = 0;
   private lastFrameTime = performance.now();
+  private fpsFrameCount = 0;
+  private fpsElapsed = 0;
+  private fps = 0;
   private earthInfoThrottle = 0;
+  private sceneBackgroundColor = new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR);
+  private fogSettings: FogSettings = {
+    enabled: true,
+    color: DEFAULT_FOG_COLOR,
+    near: DEFAULT_FOG_NEAR,
+    far: DEFAULT_FOG_FAR,
+  };
   private hdriSettings: HdriSettings = {
     enabled: true,
-    background: true,
+    background: DEFAULT_HDRI_BACKGROUND,
+    backgroundColor: DEFAULT_SCENE_BACKGROUND_COLOR,
     intensity: DEFAULT_HDRI_INTENSITY,
     blur: DEFAULT_HDRI_BLUR,
+    rotation: DEFAULT_HDRI_ROTATION,
   };
   private shadowBounds = new THREE.Box3();
   private shadowCenter = new THREE.Vector3();
   private shadowSize = new THREE.Vector3();
+  private modelCenter = new THREE.Vector3();
+  private sunRotation = DEFAULT_SUN_ROTATION;
+  private readonly sunHeight = 80;
+  private readonly sunHorizontalDistance = Math.sqrt(50 * 50 + 30 * 30);
+  private renderFeatures: RenderFeatureSettings = {
+    ...DEFAULT_RENDER_FEATURE_SETTINGS,
+  };
 
   // ── Sub-systems ────────────────────────────────────────────────────────
   readonly cameraManager: CameraManager;
-  readonly terrainMask: TerrainMaskSystem;
-  readonly polygonTool: PolygonTool;
   readonly gizmoTool: GizmoTool;
   readonly tileManager: TileManager;
   readonly placementControls: PlacementControls;
@@ -113,14 +165,12 @@ export class SceneEngine {
   /** Terrain surface Y at the model's XZ position — used as reference for absolute height offset */
   private _terrainBaseY = 0;
 
-  // ── Infinite grass plane (shown when no Google Earth geometry) ────────
-  private _grassPlane: THREE.Mesh | null = null;
-  private _grassTexture: THREE.CanvasTexture | null = null;
+  // ── Scene background shell ─────────────────────────────────────────────
+  private _lowerHemisphere: THREE.Mesh | null = null;
 
   // ── Editor state ───────────────────────────────────────────────────────
   private _editorPhase: EditorPhase = "idle";
   private _showRenderOverlay = false;
-  private _tileCameraOverride: THREE.Camera | null = null;
 
   get editorPhase() { return this._editorPhase; }
   get showRenderOverlay() { return this._showRenderOverlay; }
@@ -137,8 +187,12 @@ export class SceneEngine {
 
     // ── Scene ──────────────────────────────────────────────────────────
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color("#05070d");
-    scene.fog = new THREE.Fog("#b0c4d8", 0.01, 10000);
+    scene.background = this.sceneBackgroundColor;
+    scene.fog = new THREE.Fog(
+      this.fogSettings.color,
+      this.fogSettings.near,
+      this.fogSettings.far,
+    );
     this.scene = scene;
 
     // ── Cameras ────────────────────────────────────────────────────────
@@ -159,7 +213,7 @@ export class SceneEngine {
 
     // ── Renderer ────────────────────────────────────────────────────────
     const renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: false,
       alpha: true,
       logarithmicDepthBuffer: true,
       powerPreference: "high-performance",
@@ -167,7 +221,7 @@ export class SceneEngine {
     });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMapping = THREE.NoToneMapping;
     renderer.toneMappingExposure = DEFAULT_TONE_MAPPING_EXPOSURE;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -176,7 +230,8 @@ export class SceneEngine {
 
     // ── Controls ────────────────────────────────────────────────────────
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
+    controls.enableDamping = false;
+    controls.rotateSpeed = 0.5;
     controls.screenSpacePanning = true;
     controls.target.set(0, 0, 0);
     controls.minDistance = 5;
@@ -197,11 +252,12 @@ export class SceneEngine {
       opts.onTransitionEnd(targetScene, targetOpts);
     });
 
+    this.cameraManager.addEventListener("flyModeChanged", () => this._emitState());
+
     // ── Lights ──────────────────────────────────────────────────────────
-    const hemiLight = new THREE.HemisphereLight("#cfe3ff", "#3a3025", 0.55);
-    const ambientLight = new THREE.AmbientLight("#fff8ef", 0.08);
-    const sunLight = new THREE.DirectionalLight("#fff3de", 2.0);
-    sunLight.position.set(50, 80, 30);
+    const hemiLight = new THREE.HemisphereLight("#bfd8ff", "#352d24", 0.28);
+    const ambientLight = new THREE.AmbientLight("#fff8ef", 0.03);
+    const sunLight = new THREE.DirectionalLight("#fff0d6", 3.2);
     sunLight.castShadow = true;
     sunLight.shadow.mapSize.set(4096, 4096);
     sunLight.shadow.camera.near = 0.5;
@@ -212,11 +268,13 @@ export class SceneEngine {
     sunLight.shadow.camera.bottom = -60;
     sunLight.shadow.bias = -0.0005;
     sunLight.shadow.normalBias = 0.03;
+    sunLight.shadow.radius = 2;
     this.sunLight = sunLight;
     scene.add(hemiLight, ambientLight, sunLight, sunLight.target);
+    this._updateSunLight(new THREE.Vector3());
 
-    // ── Infinite grass plane (visible before/without Google Earth tiles) ─
-    this._showGrassPlane();
+    // ── Lower hemisphere shell (keeps the world below the horizon gray) ──
+    this._showLowerHemisphere();
 
     // ── HDRI ────────────────────────────────────────────────────────────
     const pmrem = new THREE.PMREMGenerator(renderer);
@@ -232,22 +290,56 @@ export class SceneEngine {
     });
 
     // ── Post-processing ─────────────────────────────────────────────────
-    const composer = new EffectComposer(renderer);
+    const composer = new EffectComposer(renderer, {
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
     const renderPass = new RenderPass(scene, camera);
     composer.addPass(renderPass);
-    const ssaoPass = new SSAOPass(scene, camera, 1, 1);
-    ssaoPass.kernelRadius = 8;
-    ssaoPass.minDistance = 0.005;
-    ssaoPass.maxDistance = 0.1;
-    composer.addPass(ssaoPass);
-    composer.addPass(new OutputPass());
+    const n8aoPass = new N8AOPostPass(
+      scene,
+      camera,
+      mountNode.clientWidth,
+      mountNode.clientHeight,
+    );
+    n8aoPass.setQualityMode("High");
+    n8aoPass.configuration.screenSpaceRadius = true;
+    n8aoPass.configuration.aoRadius = 48;
+    n8aoPass.configuration.distanceFalloff = 0.15;
+    n8aoPass.configuration.intensity = 4.0;
+    n8aoPass.configuration.halfRes = false;
+    composer.addPass(n8aoPass);
+
+    const bloomEffect = new BloomEffect({
+      mipmapBlur: true,
+      luminanceThreshold: 0.35,
+      luminanceSmoothing: 0.22,
+      intensity: DEFAULT_BLOOM_INTENSITY,
+      radius: 0.92,
+    });
+    const toneMappingEffect = new ToneMappingEffect({
+      mode: ToneMappingMode.ACES_FILMIC,
+    });
+    const fxaaEffect = new FXAAEffect();
+    fxaaEffect.minEdgeThreshold = 0.0312;
+    fxaaEffect.maxEdgeThreshold = 0.125;
+    fxaaEffect.subpixelQuality = 0.75;
+    const bloomPass = new EffectPass(camera, bloomEffect);
+    const toneMappingPass = new EffectPass(camera, toneMappingEffect);
+    const antialiasPass = new EffectPass(camera, fxaaEffect);
+    composer.addPass(bloomPass);
+    composer.addPass(toneMappingPass);
+    composer.addPass(antialiasPass);
     this.composer = composer;
     this.renderPass = renderPass;
-    this.ssaoPass = ssaoPass;
+    this.n8aoPass = n8aoPass;
+    this.bloomEffect = bloomEffect;
+    this.bloomPass = bloomPass;
+    this.toneMappingPass = toneMappingPass;
+    this.antialiasPass = antialiasPass;
+    this.toneMappingEffect = toneMappingEffect;
 
     // ── Sub-systems ─────────────────────────────────────────────────────
-    this.terrainMask = new TerrainMaskSystem();
-    this.polygonTool = new PolygonTool(scene, _sharedRaycaster);
     this.gizmoTool = new GizmoTool(scene);
     this.placementControls = new PlacementControls();
 
@@ -256,23 +348,17 @@ export class SceneEngine {
       renderer,
       scene,
       earthDetail: opts.earthDetail,
-      onMesh: (mesh) => this.terrainMask.register(mesh),
+      onMesh: () => {},
       onLoadPhaseChange: opts.onLoadPhaseChange,
       onLoadProgressChange: opts.onLoadProgressChange,
       onEarthInfoChange: opts.onEarthInfoChange,
       onFrozen: (terrainY, autoHeight) => {
-        // Hide the infinite grass plane — real Google Earth geometry is now loaded
-        this._hideGrassPlane();
         camera.position.set(0, autoHeight, autoHeight * 0.6);
         controls.target.set(0, terrainY, 0);
         controls.enabled = true;
         controls.maxDistance = 2000;
         opts.onFrozen(terrainY, autoHeight);
       },
-    });
-    this.tileManager.addEventListener("tilesCreated", (e: Event) => {
-      const { tiles } = e as Event & { tiles: THREE.Object3D };
-      this.terrainMask.register(tiles);
     });
 
     // ── Pointer events ───────────────────────────────────────────────────
@@ -288,6 +374,7 @@ export class SceneEngine {
 
     // ── Animation loop ───────────────────────────────────────────────────
     this._animate();
+    this.applyRenderFeatureSettings(this.renderFeatures);
 
     // Store for cleanup
     (this as any)._resizeObserver = resizeObserver;
@@ -298,7 +385,6 @@ export class SceneEngine {
 
   setEditorPhase(phase: EditorPhase) {
     this._editorPhase = phase;
-    this.polygonTool.setConfig({ editorPhase: phase });
     this._emitState();
   }
 
@@ -310,26 +396,78 @@ export class SceneEngine {
     this.tileManager.setGeometricErrorMultiplier(multiplier);
   }
 
+  applyRenderFeatureSettings(opts: RenderFeatureSettings) {
+    this.renderFeatures = { ...opts };
+    this.n8aoPass.enabled = opts.ambientOcclusionEnabled;
+    this.bloomPass.enabled = opts.bloomEnabled;
+    this.toneMappingPass.enabled = opts.toneMappingEnabled;
+    this.antialiasPass.enabled = opts.antialiasEnabled;
+    this._syncComposerOutputPass();
+    this._syncShadowState();
+  }
+
+  private _syncFogState(activeCamera = this.cameraManager.activeCamera ?? this.cameraManager.perspCamera) {
+    const fogEnabled =
+      this.fogSettings.enabled && activeCamera !== this.cameraManager.orthoCamera;
+
+    if (!fogEnabled) {
+      this.scene.fog = null;
+      return;
+    }
+
+    const sceneFog = this.scene.fog;
+    if (sceneFog instanceof THREE.Fog) {
+      sceneFog.color.set(this.fogSettings.color);
+      sceneFog.near = this.fogSettings.near;
+      sceneFog.far = this.fogSettings.far;
+      return;
+    }
+
+    this.scene.fog = new THREE.Fog(
+      this.fogSettings.color,
+      this.fogSettings.near,
+      this.fogSettings.far,
+    );
+  }
+
+  applyFogSettings(opts: FogSettings) {
+    const near = Math.max(0, Math.min(opts.near, opts.far));
+    const far = Math.max(near, opts.far);
+    this.fogSettings = {
+      ...opts,
+      near,
+      far,
+    };
+    this._syncFogState();
+  }
+
   applyHdriSettings(opts: {
     enabled: boolean;
     background: boolean;
+    backgroundColor: string;
     intensity: number;
     blur: number;
+    rotation: number;
   }) {
-    this.hdriSettings = { ...opts };
+    const rotation = THREE.MathUtils.euclideanModulo(opts.rotation, 360);
+    this.hdriSettings = { ...opts, rotation };
+    this.sceneBackgroundColor.set(opts.backgroundColor);
 
     const scene = this.scene;
     const envMap = this.envTexture;
+    const rotationRadians = THREE.MathUtils.degToRad(rotation);
+    scene.environmentRotation.set(0, rotationRadians, 0);
+    scene.backgroundRotation.set(0, rotationRadians, 0);
 
     if (opts.enabled && envMap) {
       scene.environment = envMap;
       scene.environmentIntensity = opts.intensity;
-      scene.background = opts.background ? envMap : new THREE.Color("#05070d");
+      scene.background = opts.background ? envMap : this.sceneBackgroundColor;
       scene.backgroundIntensity = opts.intensity;
       scene.backgroundBlurriness = opts.blur;
     } else {
       scene.environment = null;
-      scene.background = new THREE.Color("#05070d");
+      scene.background = this.sceneBackgroundColor;
       scene.backgroundIntensity = 1.0;
       scene.backgroundBlurriness = 0.0;
       scene.environmentIntensity = 0.0;
@@ -340,25 +478,38 @@ export class SceneEngine {
 
   setToneMappingExposure(value: number) {
     this.renderer.toneMappingExposure = value;
+    this.toneMappingEffect.blendMode.opacity.value = this.renderFeatures.toneMappingEnabled
+      ? 1
+      : 0;
   }
 
-  setPolygonConfig(cfg: Partial<PolygonToolConfig>) {
-    this.polygonTool.setConfig(cfg);
+  setBloomIntensity(value: number) {
+    this.bloomEffect.intensity = Math.max(0, value);
+  }
+
+  setSunRotation(value: number) {
+    const normalized = ((value % 360) + 360) % 360;
+    this.sunRotation = normalized;
+    if (this.modelWrapper) {
+      this._refreshSunTracking(this.modelWrapper);
+      return;
+    }
+
+    this._updateSunLight(new THREE.Vector3());
   }
 
   refreshModelMaterials() {
     const model = this.rawModel;
     if (!model) return;
 
-    this.terrainMask.register(model);
     model.traverse((child) => {
       const mesh = child as THREE.Mesh & {
         material?: THREE.Material | THREE.Material[];
       };
       if (!mesh.isMesh || !mesh.material) return;
 
-      mesh.castShadow = true;
-      mesh.receiveShadow = true;
+      mesh.castShadow = this.renderFeatures.shadowsEnabled;
+      mesh.receiveShadow = this.renderFeatures.shadowsEnabled;
 
       const materials = Array.isArray(mesh.material)
         ? mesh.material
@@ -372,12 +523,8 @@ export class SceneEngine {
     if (this._editorPhase === "placing_building" && this.modelWrapper) {
       this.gizmoTool.rebuild(this.modelWrapper);
     }
-  }
 
-  updateTerrainMask() {
-    const { polygonTool, terrainMask } = this;
-    const enabled = polygonTool.closed && polygonTool.vertices.length >= 3;
-    terrainMask.updateUniforms(polygonTool.vertices, enabled);
+    this._syncShadowState();
   }
 
   removeModel() {
@@ -411,12 +558,15 @@ export class SceneEngine {
     } else {
       wrapper.position.y = this.modelHeightOffset;
     }
+
+    this._refreshSunTracking(wrapper);
   }
 
   nudgeModel(delta: number) {
     const wrapper = this.modelWrapper;
     if (!wrapper) return;
     wrapper.position.y += delta;
+    this._refreshSunTracking(wrapper);
     if (this._editorPhase === "placing_building") {
       this.gizmoTool.rebuild(wrapper);
     }
@@ -428,6 +578,7 @@ export class SceneEngine {
     const wrapper = this.modelWrapper;
     if (!wrapper) return;
     wrapper.position.y = this._terrainBaseY + offset;
+    this._refreshSunTracking(wrapper);
     if (this._editorPhase === "placing_building") {
       this.gizmoTool.rebuild(wrapper);
     }
@@ -451,10 +602,17 @@ export class SceneEngine {
   }
 
   captureBlob(): Promise<Blob | null> {
+    this._syncFogState();
     this.composer.render();
     return new Promise((resolve) => {
       this.renderer.domElement.toBlob((blob) => resolve(blob), "image/png");
     });
+  }
+
+  captureDataUrl(): string {
+    this._syncFogState();
+    this.composer.render();
+    return this.renderer.domElement.toDataURL("image/png");
   }
 
   /** Apply a saved scene's camera state instantly. */
@@ -520,6 +678,7 @@ export class SceneEngine {
     }
 
     this._emitState();
+    this._syncFogState(cm.activeCamera);
   }
 
   saveCurrentScene(sceneCounter: { current: number }): SavedScene {
@@ -545,6 +704,7 @@ export class SceneEngine {
       isFlyMode: isFlyMode || undefined,
       yaw: isFlyMode ? flyState!.yaw : undefined,
       pitch: isFlyMode ? flyState!.pitch : undefined,
+      thumbnailImageUrl: this.captureDataUrl(),
     };
   }
 
@@ -600,6 +760,7 @@ export class SceneEngine {
       cm.activeCamera = perspCamera;
     }
 
+    this._syncFogState(cm.activeCamera);
     this.composer.render();
 
     const link = document.createElement("a");
@@ -610,33 +771,14 @@ export class SceneEngine {
 
   // ── Editor phase transitions ──────────────────────────────────────────────
 
-  enterDrawingPolygon() {
-    const scene = this.scene;
-    this.polygonTool.clear();
-    this.gizmoTool.remove();
-    this.polygonTool.ensureGroup();
-    this.cameraManager.switchToOrthoTopDown();
-
-    // Pin tile LOD to perspective camera until first vertex placed
-    this._tileCameraOverride = this.cameraManager.perspCamera;
-
-    this.setEditorPhase("drawing_polygon");
-  }
-
   enterPlacingBuilding() {
     const wrapper = this.modelWrapper;
     if (!wrapper) return false;
 
-    const { polygonTool, cameraManager } = this;
-    if (polygonTool.closed && polygonTool.vertices.length >= 3) {
-      const center = polygonTool.getCenter();
-      wrapper.position.set(center.x, center.y, center.z);
-    }
+    const { cameraManager } = this;
 
-    // Snap to terrain on entering placement
     this.snapModelToTerrain();
 
-    // Activate TransformControls on the main perspective camera
     const controls = (cameraManager as any).controls as OrbitControls;
     this.placementControls.activate(
       cameraManager.perspCamera,
@@ -648,9 +790,9 @@ export class SceneEngine {
     this.placementControls.onTransformChange = (pos: THREE.Vector3) => {
       this.gizmoTool.rebuild(wrapper);
       this.opts.onModelPositionChange?.(pos.y - this._terrainBaseY);
+      this._refreshSunTracking(wrapper);
     };
 
-    // Switch to perspective view centred on model
     const target = new THREE.Vector3(wrapper.position.x, wrapper.position.y, wrapper.position.z);
     cameraManager.switchToPerspective(target);
 
@@ -672,59 +814,58 @@ export class SceneEngine {
   }
 
   enterIdle() {
-    this.polygonTool.clear();
     this.gizmoTool.remove();
     this.placementControls.deactivate();
     this.cameraManager.switchToPerspective();
     this.setEditorPhase("idle");
   }
 
-  // ── Infinite grass plane ─────────────────────────────────────────────────
+  // ── Lower hemisphere shell ───────────────────────────────────────────────
 
   /**
-   * Creates and adds a very large grass-textured ground plane at y=0.
-   * Shown when no Google Earth geometry is present.
+   * Creates a camera-centered lower hemisphere so everything below the horizon
+   * reads as neutral gray without relying on a large ground plane.
    */
-  private _showGrassPlane() {
-    if (this._grassPlane) return; // already visible
+  private _showLowerHemisphere() {
+    if (this._lowerHemisphere) return;
 
-    const PLANE_SIZE = 200_000;
-    const TEXTURE_TILE_M = 8; // world-metres per texture repeat
-
-    if (!this._grassTexture) {
-      this._grassTexture = createGrassTexture();
-    }
-    const tex = this._grassTexture;
-    const repeats = PLANE_SIZE / TEXTURE_TILE_M;
-    tex.repeat.set(repeats, repeats);
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    tex.anisotropy = Math.min(this.renderer.capabilities.getMaxAnisotropy(), 16);
-
-    const geo = new THREE.PlaneGeometry(PLANE_SIZE, PLANE_SIZE, 1, 1);
-    geo.rotateX(-Math.PI / 2); // lay flat (XZ plane)
-
-    const mat = new THREE.MeshStandardMaterial({
-      map: tex,
-      roughness: 1.0,
-      metalness: 0.0,
+    const geo = new THREE.SphereGeometry(
+      LOWER_HEMISPHERE_RADIUS,
+      48,
+      24,
+      0,
+      Math.PI * 2,
+      Math.PI / 2,
+      Math.PI / 2,
+    );
+    const mat = new THREE.MeshBasicMaterial({
+      color: LOWER_HEMISPHERE_COLOR,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
     });
+    mat.toneMapped = false;
 
-    const plane = new THREE.Mesh(geo, mat);
-    plane.receiveShadow = true;
-    plane.name = "infiniteGrassPlane";
+    const hemisphere = new THREE.Mesh(geo, mat);
+    hemisphere.frustumCulled = false;
+    hemisphere.renderOrder = -1000;
+    hemisphere.name = "lowerSceneHemisphere";
 
-    this.scene.add(plane);
-    this._grassPlane = plane;
+    this.scene.add(hemisphere);
+    this._lowerHemisphere = hemisphere;
   }
 
-  private _hideGrassPlane() {
-    if (!this._grassPlane) return;
-    this.scene.remove(this._grassPlane);
-    this._grassPlane.geometry.dispose();
-    (this._grassPlane.material as THREE.Material).dispose();
-    this._grassPlane = null;
-    // Keep texture cached for potential re-show
+  private _hideLowerHemisphere() {
+    if (!this._lowerHemisphere) return;
+    this.scene.remove(this._lowerHemisphere);
+    this._lowerHemisphere.geometry.dispose();
+    (this._lowerHemisphere.material as THREE.Material).dispose();
+    this._lowerHemisphere = null;
+  }
+
+  private _syncLowerHemisphere(camera: THREE.Camera) {
+    if (!this._lowerHemisphere) return;
+    this._lowerHemisphere.position.copy(camera.position);
   }
 
   // ── Cleanup ───────────────────────────────────────────────────────────────
@@ -738,16 +879,12 @@ export class SceneEngine {
     this.renderer.domElement.removeEventListener("pointerdown", this._onPointerDown);
     this.renderer.domElement.removeEventListener("pointermove", this._onPointerMove);
     this.renderer.domElement.removeEventListener("pointerup", this._onPointerUp);
-    this.renderer.domElement.removeEventListener("dblclick", this._onDoubleClick);
-    this.renderer.domElement.removeEventListener("contextmenu", this._onContextMenu);
 
     resizeObserver?.disconnect();
     const onResize: EventListener = (this as any)._onResize;
     if (onResize) window.removeEventListener("resize", onResize);
 
     this.tileManager.dispose();
-    this.terrainMask.dispose();
-    this.polygonTool.dispose();
     this.gizmoTool.dispose();
     this.placementControls.deactivate();
     this.cameraManager.dispose();
@@ -756,8 +893,7 @@ export class SceneEngine {
       this.scene.remove(this.modelWrapper);
       disposeObjectContent(this.modelWrapper);
     }
-    this._hideGrassPlane();
-    if (this._grassTexture) { this._grassTexture.dispose(); this._grassTexture = null; }
+    this._hideLowerHemisphere();
     if (this.envTexture) this.envTexture.dispose();
     if ((this as any)._flyState) (this as any)._flyState.active = false;
 
@@ -777,15 +913,15 @@ export class SceneEngine {
     const now = performance.now();
     const delta = (now - this.lastFrameTime) / 1000;
     this.lastFrameTime = now;
+    this._sampleFps(delta);
+    this.tileManager.sampleFrameTime(delta * 1000);
 
     const cm = this.cameraManager;
     const activeCamera = cm.activeCamera ?? cm.perspCamera;
-    const tileCamera = this._tileCameraOverride ?? activeCamera;
 
-    // Camera tick (transitions + fly + orbit)
     cm.tick(delta, this._showRenderOverlay);
+    this._syncFogState(cm.activeCamera ?? cm.perspCamera);
 
-    // Terrain collision
     const tiles = this.tileManager.tiles;
     if (tiles && this.tileManager.phase === "frozen") {
       const camera = cm.perspCamera;
@@ -803,33 +939,27 @@ export class SceneEngine {
       }
     }
 
-    // Tile manager tick
     if (this.tileManager.loader) {
-      const frozen = this.tileManager.tick(tileCamera);
-      if (frozen) {
-        // TileManager fires onFrozen callback, which handles camera + step
-      }
+      this.tileManager.tick(activeCamera);
     }
 
-    // Release tile camera override once first polygon vertex is placed
-    // (handled by callers via setTileCameraOverride)
-
-    // Sun light tracking
     const wrapper = this.modelWrapper;
     if (wrapper && this.sunLight.shadow) {
-      this._updateSunShadowBounds(wrapper);
+      this._refreshSunTracking(
+        wrapper,
+        this.renderFeatures.shadowsEnabled &&
+          this.renderFeatures.autoShadowFramingEnabled,
+      );
+    } else {
+      this._updateSunLight(new THREE.Vector3());
     }
 
-    // Update composer cameras
-    this.renderPass.camera = activeCamera;
-    this.ssaoPass.camera = activeCamera;
+    this.composer.setMainCamera(activeCamera);
+    this.n8aoPass.camera = activeCamera;
+    this._syncLowerHemisphere(activeCamera);
 
     this.composer.render();
   };
-
-  setTileCameraOverride(camera: THREE.Camera | null) {
-    this._tileCameraOverride = camera;
-  }
 
   // ── Resize ────────────────────────────────────────────────────────────────
 
@@ -839,8 +969,80 @@ export class SceneEngine {
     this.cameraManager.handleResize(w, h);
     this.renderer.setSize(w, h, false);
     this.composer.setSize(w, h);
+  }
 
+  private _syncComposerOutputPass() {
+    const passes = [
+      this.renderPass,
+      this.n8aoPass,
+      this.bloomPass,
+      this.toneMappingPass,
+      this.antialiasPass,
+    ];
 
+    passes.forEach((pass) => {
+      pass.renderToScreen = false;
+    });
+
+    for (let index = passes.length - 1; index >= 0; index -= 1) {
+      const pass = passes[index];
+      if (!pass.enabled) continue;
+      pass.renderToScreen = true;
+      return;
+    }
+
+    this.renderPass.renderToScreen = true;
+  }
+
+  private _syncShadowState() {
+    const shadowsEnabled = this.renderFeatures.shadowsEnabled;
+    this.renderer.shadowMap.enabled = shadowsEnabled;
+    this.sunLight.castShadow = shadowsEnabled;
+
+    const model = this.rawModel;
+    if (model) {
+      model.traverse((child) => {
+        const mesh = child as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        mesh.castShadow = shadowsEnabled;
+        mesh.receiveShadow = shadowsEnabled;
+      });
+    }
+
+    if (this.modelWrapper) {
+      this._refreshSunTracking(this.modelWrapper);
+    } else {
+      this._updateSunLight(new THREE.Vector3());
+    }
+  }
+
+  private _refreshSunTracking(
+    wrapper: THREE.Object3D,
+    recomputeModelCenter = true,
+  ) {
+    if (
+      this.renderFeatures.shadowsEnabled &&
+      this.renderFeatures.autoShadowFramingEnabled &&
+      this.sunLight.shadow
+    ) {
+      this._updateSunShadowBounds(wrapper);
+      return;
+    }
+
+    if (recomputeModelCenter) {
+      this._getWrapperCenter(wrapper, this.modelCenter);
+    }
+
+    this._updateSunLight(this.modelCenter);
+  }
+
+  private _getWrapperCenter(wrapper: THREE.Object3D, target: THREE.Vector3) {
+    const bounds = this.shadowBounds.setFromObject(wrapper);
+    if (bounds.isEmpty()) {
+      return target.set(0, 0, 0);
+    }
+
+    return bounds.getCenter(target);
   }
 
   private _updateSunShadowBounds(wrapper: THREE.Object3D) {
@@ -862,8 +1064,19 @@ export class SceneEngine {
     shadowCamera.far = verticalSpan;
     shadowCamera.updateProjectionMatrix();
 
-    this.sunLight.position.set(center.x + 50, center.y + 80, center.z + 30);
-    this.sunLight.target.position.copy(center);
+    this._updateSunLight(center);
+  }
+
+  private _updateSunLight(target: THREE.Vector3) {
+    const radians = THREE.MathUtils.degToRad(this.sunRotation);
+    const horizontalX = Math.cos(radians) * this.sunHorizontalDistance;
+    const horizontalZ = Math.sin(radians) * this.sunHorizontalDistance;
+    this.sunLight.position.set(
+      target.x + horizontalX,
+      target.y + this.sunHeight,
+      target.z + horizontalZ,
+    );
+    this.sunLight.target.position.copy(target);
     this.sunLight.target.updateMatrixWorld();
   }
 
@@ -877,16 +1090,6 @@ export class SceneEngine {
     );
   }
 
-  private _raycastTerrain(ndc: THREE.Vector2): THREE.Vector3 | null {
-    const tiles = this.tileManager.tiles;
-    const cam = this.cameraManager.activeCamera;
-    if (!tiles || !cam) return null;
-    _sharedRaycaster.setFromCamera(ndc, cam);
-    _sharedRaycaster.far = RAYCASTER_FAR;
-    const hits = _sharedRaycaster.intersectObject(tiles, true);
-    return hits.length > 0 ? hits[0].point.clone() : null;
-  }
-
   private _screenToWorldXZ(clientX: number, clientY: number): THREE.Vector3 | null {
     const cam = this.cameraManager.activeCamera;
     if (!cam) return null;
@@ -897,36 +1100,10 @@ export class SceneEngine {
     return _sharedRaycaster.ray.intersectPlane(plane, target) ? target : null;
   }
 
-  private _pickModelMaterialSlot(clientX: number, clientY: number) {
-    const model = this.rawModel;
-    const cam = this.cameraManager.activeCamera;
-    if (!model || !cam) return null;
-
-    _sharedRaycaster.setFromCamera(this._screenToNDC(clientX, clientY), cam);
-    _sharedRaycaster.far = RAYCASTER_FAR;
-    const hits = _sharedRaycaster.intersectObject(model, true);
-    if (hits.length === 0) return null;
-
-    return getMaterialSlotIdFromIntersection(hits[0]);
-  }
-
   private _onPointerDown = (event: PointerEvent) => {
     this.pointerStart = { x: event.clientX, y: event.clientY };
     const phase = this._editorPhase;
     const controls = (this.cameraManager as any).controls as OrbitControls;
-
-    if (phase === "drawing_polygon" && event.button === 0) {
-      const ndc = this._screenToNDC(event.clientX, event.clientY);
-      const vertexIndex = this.polygonTool.getHoveredVertex(ndc, this.cameraManager.activeCamera);
-      if (vertexIndex !== null) {
-        this.polygonTool.startVertexDrag(vertexIndex);
-        this.pointerIsDown = true;
-        controls.enabled = false;
-        event.preventDefault();
-        event.stopPropagation();
-        return;
-      }
-    }
 
     if (event.button !== 0) {
       this.pointerIsDown = false;
@@ -956,30 +1133,8 @@ export class SceneEngine {
 
   private _onPointerMove = (event: PointerEvent) => {
     const phase = this._editorPhase;
-    const controls = (this.cameraManager as any).controls as OrbitControls;
-
-    if (phase === "drawing_polygon") {
-      const ndc = this._screenToNDC(event.clientX, event.clientY);
-
-      if (this.polygonTool.isDraggingVertex && this.pointerIsDown) {
-        const terrainHit = this._raycastTerrain(ndc);
-        if (terrainHit) this.polygonTool.moveVertex(terrainHit);
-        event.preventDefault();
-        return;
-      }
-
-      const hoveredVertex = this.polygonTool.getHoveredVertex(ndc, this.cameraManager.activeCamera);
-      this.polygonTool.setHoverIndex(hoveredVertex);
-      this._emitState();
-
-      if (this.polygonTool.vertices.length > 0 && !this.polygonTool.closed) {
-        const terrainHit = this._raycastTerrain(ndc);
-        if (terrainHit) this.polygonTool.updatePreviewLine(terrainHit);
-      }
-    }
 
     if (phase === "placing_building") {
-      // If TC is dragging, skip our own gizmo logic
       if (this.placementControls.isDragging) return;
 
       if (!this.pointerIsDown) {
@@ -1008,19 +1163,7 @@ export class SceneEngine {
     const controls = (this.cameraManager as any).controls as OrbitControls;
     const dx = event.clientX - this.pointerStart.x;
     const dy = event.clientY - this.pointerStart.y;
-    const isClick = Math.sqrt(dx * dx + dy * dy) < 6;
-
-    if (phase === "drawing_polygon" && this.polygonTool.isDraggingVertex) {
-      const dragIdx = this.polygonTool.endVertexDrag();
-      controls.enabled = true;
-      this.pointerIsDown = false;
-      if (isClick && dragIdx === 0 && !this.polygonTool.closed && this.polygonTool.vertices.length >= 3) {
-        this.polygonTool.closePolygon();
-        this.updateTerrainMask();
-        this._emitState();
-      }
-      return;
-    }
+    const moved = Math.sqrt(dx * dx + dy * dy) >= 6;
 
     if (event.button !== 0) {
       this.pointerIsDown = false;
@@ -1038,84 +1181,11 @@ export class SceneEngine {
       }, 0);
       return;
     }
-
-    if (phase === "drawing_polygon" && isClick && !this.polygonTool.closed) {
-      const ndc = this._screenToNDC(event.clientX, event.clientY);
-      const terrainHit = this._raycastTerrain(ndc);
-      if (terrainHit) {
-        if (this.polygonTool.vertices.length >= 3) {
-          const near = this.polygonTool.isNearFirstVertex(
-            event.clientX, event.clientY,
-            this.cameraManager.activeCamera,
-            this.renderer.domElement,
-          );
-          if (near) {
-            this.polygonTool.closePolygon();
-            this.updateTerrainMask();
-            this._emitState();
-            this.pointerIsDown = false;
-            return;
-          }
-        }
-        const isFirst = this.polygonTool.addVertex(terrainHit);
-        if (isFirst) this._tileCameraOverride = null;
-        this.updateTerrainMask();
-        this._emitState();
-      }
-    }
-
-    if (phase === "drawing_polygon" && isClick && this.polygonTool.closed) {
-      const ndc = this._screenToNDC(event.clientX, event.clientY);
-      const clickedVertex = this.polygonTool.getHoveredVertex(ndc, this.cameraManager.activeCamera);
-      if (clickedVertex === null) {
-        const insertAfterIndex = this.polygonTool.getEdgeInsertIndex(
-          event.clientX, event.clientY,
-          this.cameraManager.activeCamera,
-          this.renderer.domElement,
-        );
-        const terrainHit = this._raycastTerrain(ndc);
-        if (insertAfterIndex !== null && terrainHit) {
-          this.polygonTool.insertVertex(insertAfterIndex, terrainHit);
-          this.updateTerrainMask();
-        }
-      }
-    }
-
-    if (
-      isClick &&
-      (phase === "placing_building" || phase === "ready")
-    ) {
-      this.opts.onModelSurfacePick?.(
-        this._pickModelMaterialSlot(event.clientX, event.clientY),
-      );
+    if (phase === "placing_building" && !moved) {
+      controls.enabled = true;
     }
 
     this.pointerIsDown = false;
-  };
-
-  private _onDoubleClick = () => {
-    if (
-      this._editorPhase === "drawing_polygon" &&
-      !this.polygonTool.closed &&
-      this.polygonTool.vertices.length >= 3
-    ) {
-      this.polygonTool.closePolygon();
-      this.updateTerrainMask();
-      this._emitState();
-    }
-  };
-
-  private _onContextMenu = (event: MouseEvent) => {
-    if (this._editorPhase !== "drawing_polygon" || !this.polygonTool.closed) return;
-    const vertexIndex = this.polygonTool.getHoveredVertex(
-      this._screenToNDC(event.clientX, event.clientY),
-      this.cameraManager.activeCamera,
-    );
-    if (vertexIndex === null) return;
-    event.preventDefault();
-    this.polygonTool.removeVertex(vertexIndex);
-    this.updateTerrainMask();
-    this._emitState();
   };
 
   private _bindPointerEvents() {
@@ -1123,8 +1193,6 @@ export class SceneEngine {
     el.addEventListener("pointerdown", this._onPointerDown);
     el.addEventListener("pointermove", this._onPointerMove);
     el.addEventListener("pointerup", this._onPointerUp);
-    el.addEventListener("dblclick", this._onDoubleClick);
-    el.addEventListener("contextmenu", this._onContextMenu);
   }
 
   private _emitState() {
@@ -1132,8 +1200,23 @@ export class SceneEngine {
       editorPhase: this._editorPhase,
       gizmoHoverType: this.gizmoTool.hoverType,
       flyActive: this.cameraManager.isFlyActive,
-      polygonClosed: this.polygonTool.closed,
-      polygonVertexCount: this.polygonTool.vertices.length,
+      fps: this.fps,
     });
+  }
+
+  private _sampleFps(delta: number) {
+    this.fpsFrameCount += 1;
+    this.fpsElapsed += delta;
+
+    if (this.fpsElapsed < 0.25) return;
+
+    const nextFps = Math.round(this.fpsFrameCount / this.fpsElapsed);
+    this.fpsFrameCount = 0;
+    this.fpsElapsed = 0;
+
+    if (nextFps === this.fps) return;
+
+    this.fps = nextFps;
+    this._emitState();
   }
 }

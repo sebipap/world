@@ -198,6 +198,7 @@ export class CameraManager extends EventTarget {
     };
 
     camera.fov = fov;
+    camera.updateProjectionMatrix();
     this.updatePerspClipPlanes({ minNear: 0.1 });
     this.activeCamera = camera;
     controls.enabled = false;
@@ -224,6 +225,7 @@ export class CameraManager extends EventTarget {
   setFlyFov(fov: number) {
     if (!this.flyState?.active) return;
     this.perspCamera.fov = fov;
+    this.perspCamera.updateProjectionMatrix();
     this.updatePerspClipPlanes({ minNear: 0.1 });
   }
 

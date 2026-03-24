@@ -3,7 +3,6 @@ import { CheckCircle } from "@solar-icons/react";
 
 const STEPS: Array<{ key: WizardStep; label: string }> = [
   { key: "location", label: "Location" },
-  { key: "terrain", label: "Terrain" },
   { key: "upload", label: "Model" },
   { key: "scene", label: "Scene" },
 ];

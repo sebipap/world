@@ -70,6 +70,24 @@ export const MODEL_MATERIAL_PRESET_OPTIONS: Array<{
 const loader = new THREE.TextureLoader();
 let leakingTexturePromise: Promise<LoadedMaterialTextures> | null = null;
 
+function resolvePreferredSide(
+  material: THREE.Material & {
+    side?: THREE.Side;
+    transparent?: boolean;
+    alphaTest?: number;
+  },
+) {
+  if (material.side !== undefined) {
+    return material.side;
+  }
+
+  if ((material.alphaTest ?? 0) > 0 || material.transparent) {
+    return THREE.DoubleSide;
+  }
+
+  return THREE.FrontSide;
+}
+
 function loadTexture(url: string, opts?: { color?: boolean }) {
   return new Promise<THREE.Texture>((resolve, reject) => {
     loader.load(
@@ -162,7 +180,7 @@ function createStandardMaterial(template: THREE.Material) {
     emissive: typed.emissive?.clone() ?? new THREE.Color("#000000"),
     transparent: typed.transparent ?? false,
     opacity: typed.opacity ?? 1,
-    side: typed.side ?? THREE.FrontSide,
+    side: resolvePreferredSide(typed),
     flatShading: typed.flatShading ?? false,
     alphaTest: typed.alphaTest ?? 0,
     wireframe: typed.wireframe ?? false,
@@ -249,7 +267,7 @@ function createPresetMaterial(
     emissive: new THREE.Color("#000000"),
     transparent: typed.transparent ?? false,
     opacity: typed.opacity ?? 1,
-    side: typed.side ?? THREE.FrontSide,
+    side: resolvePreferredSide(typed),
     flatShading: typed.flatShading ?? false,
     alphaTest: typed.alphaTest ?? 0,
     wireframe: typed.wireframe ?? false,
@@ -317,7 +335,18 @@ export function prepareLoadedModelMaterials(root: THREE.Object3D) {
       return replacement;
     });
 
-    mesh.material = Array.isArray(mesh.material) ? upgraded : upgraded[0];
+    const finalMaterials = upgraded.map((material) => {
+      const typed = material as THREE.Material & {
+        side?: THREE.Side;
+        transparent?: boolean;
+        alphaTest?: number;
+      };
+      typed.side = resolvePreferredSide(typed);
+      material.needsUpdate = true;
+      return material;
+    });
+
+    mesh.material = Array.isArray(mesh.material) ? finalMaterials : finalMaterials[0];
   });
 }
 

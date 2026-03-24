@@ -24,7 +24,9 @@ export function useAiEdit({
 }: UseAiEditOpts) {
   const [aiEditPrompt, setAiEditPrompt] = useState("");
   const [aiEditedImageUrl, setAiEditedImageUrl] = useState<string | null>(null);
-  const [aiGeneratingSceneIds, setAiGeneratingSceneIds] = useState<Set<string>>(new Set());
+  const [aiGeneratingSceneIds, setAiGeneratingSceneIds] = useState<Set<string>>(
+    new Set(),
+  );
   const [aiEditError, setAiEditError] = useState<string | null>(null);
   const [aiEditPanelOpen, setAiEditPanelOpen] = useState(true);
 
@@ -66,10 +68,28 @@ export function useAiEdit({
 
         const result = await fal.subscribe("fal-ai/nano-banana-pro/edit", {
           input: {
+            // prompt: prompt.trim(),
+            // image_urls: [imageUrl],
+            // output_format: "png" as const,
+            // resolution: "4K" as const,
+            // LORA
+            // output_format: "png",
+            // num_inference_steps: 4,
+            // enable_safety_checker: true,
+            // image_urls: [imageUrl],
+            // prompt: prompt.trim(),
+            // loras: [
+            //   {
+            //     path: "https://v3b.fal.media/files/b/0a92af57/W1CW3y70MkfPgCkN_AeN1_realism.safetensors",
+            //   },
+            // ],
+
             prompt: prompt.trim(),
+            num_images: 1,
+            aspect_ratio: "auto",
+            output_format: "png",
             image_urls: [imageUrl],
-            output_format: "png" as const,
-            resolution: "4K" as const,
+            resolution: "2K",
           },
           logs: false,
         });
@@ -86,7 +106,8 @@ export function useAiEdit({
           setAiEditError("No image returned from the model.");
         }
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : "Unknown error occurred.";
+        const msg =
+          err instanceof Error ? err.message : "Unknown error occurred.";
         setAiEditError(msg);
       } finally {
         setAiGeneratingSceneIds((prev) => {

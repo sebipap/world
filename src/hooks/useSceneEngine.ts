@@ -24,7 +24,6 @@ export function useSceneEngine(opts: {
   earthDetail: number;
   onTransitionEnd: (scene: SavedScene, opts?: { skipOverlay?: boolean }) => void;
   onModelPositionChange?: (heightOffset: number) => void;
-  onModelSurfacePick?: (slotId: string | null) => void;
 }) {
   const engineRef = useRef<SceneEngine | null>(null);
 
@@ -32,8 +31,7 @@ export function useSceneEngine(opts: {
     editorPhase: "idle",
     gizmoHoverType: "none",
     flyActive: false,
-    polygonClosed: false,
-    polygonVertexCount: 0,
+    fps: 0,
   });
 
   const [terrainLoadPhase, setTerrainLoadPhase] = useState<TerrainLoadPhase>("streaming");
@@ -48,9 +46,6 @@ export function useSceneEngine(opts: {
 
   const onModelPositionChangeRef = useRef(opts.onModelPositionChange);
   useEffect(() => { onModelPositionChangeRef.current = opts.onModelPositionChange; }, [opts.onModelPositionChange]);
-
-  const onModelSurfacePickRef = useRef(opts.onModelSurfacePick);
-  useEffect(() => { onModelSurfacePickRef.current = opts.onModelSurfacePick; }, [opts.onModelSurfacePick]);
 
   // ── Create engine once ────────────────────────────────────────────────────
   useEffect(() => {
@@ -89,9 +84,6 @@ export function useSceneEngine(opts: {
       onModelPositionChange: (heightOffset) => {
         onModelPositionChangeRef.current?.(heightOffset);
       },
-      onModelSurfacePick: (slotId) => {
-        onModelSurfacePickRef.current?.(slotId);
-      },
     });
 
     // Create tile loader immediately after engine is ready
@@ -106,29 +98,6 @@ export function useSceneEngine(opts: {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opts.mountRef]); // Only re-create if mount node changes (never in practice)
-
-  // ── Undo/redo keyboard handler ────────────────────────────────────────────
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      const engine = engineRef.current;
-      if (!engine) return;
-      if (engine.editorPhase !== "drawing_polygon" || engine.polygonTool.closed) return;
-      if (event.key.toLowerCase() !== "z") return;
-      if (!event.metaKey && !event.ctrlKey) return;
-      event.preventDefault();
-      if (event.shiftKey) {
-        const wasEmpty = engine.polygonTool.redo();
-        if (!wasEmpty) engine.setTileCameraOverride(null);
-      } else {
-        const wentEmpty = engine.polygonTool.undo();
-        if (wentEmpty) engine.setTileCameraOverride(engine.cameraManager.perspCamera);
-      }
-      engine.updateTerrainMask();
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
 
   // ── Prevent browser zoom ───────────────────────────────────────────────────
   useEffect(() => {

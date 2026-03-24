@@ -138,7 +138,8 @@ export class ViewportManager {
     // Create perspective orbit controls for viewport 3
     if (!this.perspOrbit) {
       this.perspOrbit = new OrbitControls(this.perspCam, domElement);
-      this.perspOrbit.enableDamping = true;
+      this.perspOrbit.enableDamping = false;
+      this.perspOrbit.rotateSpeed = 0.5;
       this.perspOrbit.screenSpacePanning = true;
       this.perspOrbit.maxPolarAngle = Math.PI / 2;
       this.perspOrbit.minDistance = 1;

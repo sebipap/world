@@ -40,10 +40,7 @@ export function LocationStep({
             backdropFilter: "blur(6px)",
           }}
         >
-          <Refresh
-            className="h-10 w-10 animate-spin"
-            style={{ color: "#d97a2a" }}
-          />
+          Loading
         </div>
       )}
     </>

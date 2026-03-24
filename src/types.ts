@@ -5,6 +5,15 @@ export type ModelStats = {
   materials: number;
 };
 
+export type RenderFeatureSettings = {
+  ambientOcclusionEnabled: boolean;
+  bloomEnabled: boolean;
+  toneMappingEnabled: boolean;
+  antialiasEnabled: boolean;
+  shadowsEnabled: boolean;
+  autoShadowFramingEnabled: boolean;
+};
+
 export type MaterialPresetId = "original" | "leaking012a";
 
 export type ModelMaterialSlot = {
@@ -57,6 +66,8 @@ export type SavedScene = {
   yaw?: number;
   /** Camera pitch (radians) at save time — only present when isFlyMode is true */
   pitch?: number;
+  /** Small preview captured when the scene is saved */
+  thumbnailImageUrl?: string;
   /** URL of the nano-banana render associated with this scene */
   renderImageUrl?: string;
 };
@@ -67,6 +78,6 @@ export type TerrainMaskUniforms = {
   uTerrainMaskVertices: { value: THREE.Vector2[] };
 };
 
-export type WizardStep = "location" | "terrain" | "upload" | "scene";
+export type WizardStep = "location" | "upload" | "scene";
 
 export type TerrainLoadPhase = "streaming" | "loading" | "frozen";
