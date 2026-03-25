@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0">
+  <title>3D Earth Viewer</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      overflow: hidden;
+      background: #000;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    }
+
+    #viewport {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+    }
+
+    /* Search bar */
+    #search-container {
+      position: absolute;
+      top: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 100;
+      display: flex;
+      gap: 8px;
+    }
+
+    #search-input {
+      width: 360px;
+      padding: 10px 16px;
+      border: none;
+      border-radius: 24px;
+      background: rgba(30, 30, 30, 0.9);
+      color: #fff;
+      font-size: 14px;
+      outline: none;
+      backdrop-filter: blur(10px);
+      box-shadow: 0 2px 12px rgba(0, 0, 0, 0.4);
+    }
+
+    #search-input::placeholder {
+      color: #888;
+    }
+
+    #search-btn {
+      padding: 10px 20px;
+      border: none;
+      border-radius: 24px;
+      background: rgba(60, 120, 255, 0.9);
+      color: #fff;
+      font-size: 14px;
+      cursor: pointer;
+      backdrop-filter: blur(10px);
+      box-shadow: 0 2px 12px rgba(0, 0, 0, 0.4);
+    }
+
+    #search-btn:hover {
+      background: rgba(80, 140, 255, 1);
+    }
+
+    /* Info panel */
+    #info-panel {
+      position: absolute;
+      bottom: 40px;
+      left: 16px;
+      z-index: 100;
+      background: rgba(20, 20, 20, 0.85);
+      color: #ccc;
+      padding: 12px 16px;
+      border-radius: 12px;
+      font-size: 12px;
+      font-family: 'SF Mono', 'Fira Code', monospace;
+      line-height: 1.6;
+      backdrop-filter: blur(10px);
+      box-shadow: 0 2px 12px rgba(0, 0, 0, 0.4);
+      min-width: 220px;
+    }
+
+    #info-panel .label {
+      color: #888;
+    }
+
+    #info-panel .value {
+      color: #fff;
+    }
+
+    /* Controls help */
+    #controls-help {
+      position: absolute;
+      bottom: 40px;
+      right: 16px;
+      z-index: 100;
+      background: rgba(20, 20, 20, 0.85);
+      color: #888;
+      padding: 12px 16px;
+      border-radius: 12px;
+      font-size: 11px;
+      line-height: 1.8;
+      backdrop-filter: blur(10px);
+      box-shadow: 0 2px 12px rgba(0, 0, 0, 0.4);
+    }
+
+    #controls-help kbd {
+      background: rgba(255, 255, 255, 0.1);
+      border-radius: 4px;
+      padding: 2px 6px;
+      color: #ccc;
+      font-family: inherit;
+    }
+
+    /* Copyright */
+    #copyright {
+      position: absolute;
+      bottom: 8px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 100;
+      color: #666;
+      font-size: 10px;
+      text-align: center;
+    }
+
+    /* Detail slider */
+    #detail-container {
+      position: absolute;
+      top: 16px;
+      right: 16px;
+      z-index: 100;
+      background: rgba(20, 20, 20, 0.85);
+      padding: 12px 16px;
+      border-radius: 12px;
+      backdrop-filter: blur(10px);
+      box-shadow: 0 2px 12px rgba(0, 0, 0, 0.4);
+      color: #ccc;
+      font-size: 12px;
+    }
+
+    #detail-slider {
+      -webkit-appearance: none;
+      width: 120px;
+      height: 4px;
+      border-radius: 2px;
+      background: #444;
+      outline: none;
+      margin-top: 6px;
+      display: block;
+    }
+
+    #detail-slider::-webkit-slider-thumb {
+      -webkit-appearance: none;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #3c78ff;
+      cursor: pointer;
+    }
+
+    /* Loading indicator */
+    #loading {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 200;
+      color: #fff;
+      font-size: 16px;
+      text-align: center;
+    }
+
+    #loading .spinner {
+      border: 3px solid #333;
+      border-top: 3px solid #3c78ff;
+      border-radius: 50%;
+      width: 40px;
+      height: 40px;
+      animation: spin 0.8s linear infinite;
+      margin: 0 auto 12px;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    /* Presets bar */
+    #presets {
+      position: absolute;
+      top: 70px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 100;
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+
+    .preset-btn {
+      padding: 6px 14px;
+      border: 1px solid rgba(255, 255, 255, 0.15);
+      border-radius: 16px;
+      background: rgba(30, 30, 30, 0.8);
+      color: #ccc;
+      font-size: 12px;
+      cursor: pointer;
+      backdrop-filter: blur(10px);
+      transition: all 0.2s;
+    }
+
+    .preset-btn:hover {
+      background: rgba(60, 120, 255, 0.6);
+      color: #fff;
+      border-color: rgba(60, 120, 255, 0.8);
+    }
+  </style>
+</head>
+
+<body>
+  <div id="viewport"></div>
+
+  <div id="loading">
+    <div class="spinner"></div>
+    Loading Earth...
+  </div>
+
+  <div id="search-container">
+    <input id="search-input" type="text" placeholder="Enter coordinates: lat, lon  (e.g. 48.858, 2.294)" />
+    <button id="search-btn">Go</button>
+  </div>
+
+  <div id="presets">
+    <button class="preset-btn" data-lat="48.8584" data-lon="2.2945" data-h="300">Paris</button>
+    <button class="preset-btn" data-lat="40.7484" data-lon="-73.9857" data-h="400">New York</button>
+    <button class="preset-btn" data-lat="35.6762" data-lon="139.6503" data-h="400">Tokyo</button>
+    <button class="preset-btn" data-lat="37.8199" data-lon="-122.4783" data-h="300">San Francisco</button>
+    <button class="preset-btn" data-lat="-33.8568" data-lon="151.2153" data-h="300">Sydney</button>
+    <button class="preset-btn" data-lat="41.8902" data-lon="12.4922" data-h="200">Rome</button>
+    <button class="preset-btn" data-lat="51.5014" data-lon="-0.1419" data-h="300">London</button>
+    <button class="preset-btn" data-lat="27.1751" data-lon="78.0421" data-h="200">Taj Mahal</button>
+    <button class="preset-btn" data-lat="-22.9519" data-lon="-43.2105" data-h="500">Rio</button>
+  </div>
+
+  <div id="detail-container">
+    <span>Detail: <span id="detail-value">0.5</span></span>
+    <input id="detail-slider" type="range" min="0.05" max="2.0" value="0.5" step="0.05" />
+  </div>
+
+  <div id="info-panel">
+    <div><span class="label">Lat: </span><span class="value" id="info-lat">--</span></div>
+    <div><span class="label">Lon: </span><span class="value" id="info-lon">--</span></div>
+    <div><span class="label">Alt: </span><span class="value" id="info-alt">--</span></div>
+    <div><span class="label">Tiles: </span><span class="value" id="info-tiles">--</span></div>
+  </div>
+
+  <div id="controls-help">
+    <kbd>Left drag</kbd> Orbit &nbsp;
+    <kbd>Right drag</kbd> Pan<br>
+    <kbd>Scroll</kbd> Zoom &nbsp;
+    <kbd>Enter</kbd> Search coords
+  </div>
+
+  <div id="copyright"></div>
+
+  <script type="module" src="/src/earth.js"></script>
+</body>
+
+</html>
