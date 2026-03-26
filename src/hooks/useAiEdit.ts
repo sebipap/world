@@ -7,7 +7,7 @@ if (falApiKey) {
 }
 
 type UseAiEditOpts = {
-  activeSceneIdRef: React.MutableRefObject<string | null>;
+  getActiveSceneId: () => string | null;
   captureBlob: () => Promise<Blob | null>;
   onRenderReady: (sceneId: string, url: string) => void;
   onShowOverlay: (url: string | null) => void;
@@ -17,7 +17,7 @@ type UseAiEditOpts = {
  * Handles fal.ai image editing state and the generate flow.
  */
 export function useAiEdit({
-  activeSceneIdRef,
+  getActiveSceneId,
   captureBlob,
   onRenderReady,
   onShowOverlay,
@@ -41,7 +41,7 @@ export function useAiEdit({
         return;
       }
 
-      const targetSceneId = activeSceneIdRef.current;
+      const targetSceneId = getActiveSceneId();
 
       setAiGeneratingSceneIds((prev) => {
         const next = new Set(prev);
@@ -98,7 +98,7 @@ export function useAiEdit({
         if (images && images.length > 0) {
           const url = images[0].url;
           if (targetSceneId) onRenderReady(targetSceneId, url);
-          if (targetSceneId === activeSceneIdRef.current) {
+          if (targetSceneId === getActiveSceneId()) {
             setAiEditedImageUrl(url);
             onShowOverlay(url);
           }
@@ -117,7 +117,7 @@ export function useAiEdit({
         });
       }
     },
-    [activeSceneIdRef, captureBlob, onRenderReady, onShowOverlay],
+    [captureBlob, getActiveSceneId, onRenderReady, onShowOverlay],
   );
 
   return {

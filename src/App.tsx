@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { DownloadMinimalistic, Eye } from "@solar-icons/react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { useShallow } from "zustand/react/shallow";
 
 import { AppSidebar } from "@/components/AppSidebar";
 import { LocationStep } from "@/components/steps/LocationStep";
@@ -13,56 +14,80 @@ import { useAiEdit } from "@/hooks/useAiEdit";
 import { useHdriSettings } from "@/hooks/useHdriSettings";
 import { useSavedScenes } from "@/hooks/useSavedScenes";
 import { applyEarthTransform, getFileMaps } from "@/lib/geo";
-import type {
-  ModelStats,
-  RenderFeatureSettings,
-  SavedScene,
-  WizardStep,
-} from "@/types";
-
-const DEFAULT_RENDER_FEATURES: RenderFeatureSettings = {
-  ambientOcclusionEnabled: false,
-  bloomEnabled: true,
-  toneMappingEnabled: true,
-  antialiasEnabled: true,
-  shadowsEnabled: true,
-  autoShadowFramingEnabled: true,
-};
+import { useAppStore } from "@/store/appStore";
+import type { SavedScene } from "@/types";
 
 function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const googleApiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || "").trim();
-
-  const [wizardStep, setWizardStep] = useState<WizardStep>("location");
-  const [sidebarActiveId, setSidebarActiveId] = useState("location");
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [locationSelected, setLocationSelected] = useState(false);
+  const {
+    wizardStep,
+    setWizardStep,
+    sidebarActiveId,
+    setSidebarActiveId,
+    sidebarCollapsed,
+    setSidebarCollapsed,
+    locationSelected,
+    setLocationSelected,
+    error,
+    setError,
+    modelFile,
+    setModelFile,
+    supportFiles,
+    setSupportFiles,
+    stats,
+    setStats,
+    flyFov,
+    setFlyFov,
+    modelHeightOffset,
+    setModelHeightOffset,
+    showRenderOverlay,
+    setShowRenderOverlay,
+    earthPendingLocation,
+    setEarthPendingLocation,
+    renderFeatures,
+    toggleRenderFeature,
+  } = useAppStore(
+    useShallow((state) => ({
+      wizardStep: state.wizardStep,
+      setWizardStep: state.setWizardStep,
+      sidebarActiveId: state.sidebarActiveId,
+      setSidebarActiveId: state.setSidebarActiveId,
+      sidebarCollapsed: state.sidebarCollapsed,
+      setSidebarCollapsed: state.setSidebarCollapsed,
+      locationSelected: state.locationSelected,
+      setLocationSelected: state.setLocationSelected,
+      error: state.error,
+      setError: state.setError,
+      modelFile: state.modelFile,
+      setModelFile: state.setModelFile,
+      supportFiles: state.supportFiles,
+      setSupportFiles: state.setSupportFiles,
+      stats: state.stats,
+      setStats: state.setStats,
+      flyFov: state.flyFov,
+      setFlyFov: state.setFlyFov,
+      modelHeightOffset: state.modelHeightOffset,
+      setModelHeightOffset: state.setModelHeightOffset,
+      showRenderOverlay: state.showRenderOverlay,
+      setShowRenderOverlay: state.setShowRenderOverlay,
+      earthPendingLocation: state.earthPendingLocation,
+      setEarthPendingLocation: state.setEarthPendingLocation,
+      renderFeatures: state.renderFeatures,
+      toggleRenderFeature: state.toggleRenderFeature,
+    })),
+  );
 
   useEffect(() => {
-    const stepToPanel: Record<WizardStep, string> = {
+    const stepToPanel = {
       location: "location",
       upload: "model",
       scene: "camera",
     };
     setSidebarActiveId(stepToPanel[wizardStep]);
-  }, [wizardStep]);
-
-  const [error, setError] = useState("");
-  const [modelFile, setModelFile] = useState<File | null>(null);
-  const [supportFiles, setSupportFiles] = useState<File[]>([]);
-  const [stats, setStats] = useState<ModelStats | null>(null);
+  }, [setSidebarActiveId, wizardStep]);
   const cleanupUrlsRef = useRef<string[]>([]);
-  const [flyFov, setFlyFov] = useState(60);
-  const [modelHeightOffset, setModelHeightOffset] = useState(0);
-  const [showRenderOverlay, setShowRenderOverlay] = useState(false);
-  const [earthPendingLocation, setEarthPendingLocation] = useState<{
-    lat: number;
-    lng: number;
-  } | null>(null);
-  const [earthDetail] = useState(0.5);
-  const [renderFeatures, setRenderFeatures] = useState<RenderFeatureSettings>(
-    DEFAULT_RENDER_FEATURES,
-  );
+  const earthDetail = 0.5;
   const sceneCounter = useRef(0);
 
   const hdri = useHdriSettings();
@@ -91,16 +116,16 @@ function App() {
     ),
     onModelPositionChange: useCallback((heightOffset: number) => {
       setModelHeightOffset(Math.round(heightOffset * 10) / 10);
-    }, []),
+    }, [setModelHeightOffset]),
   });
 
   const hideRenderOverlay = useCallback(() => {
     setShowRenderOverlay(false);
-  }, []);
+  }, [setShowRenderOverlay]);
 
   const requestRenderOverlay = useCallback((url: string | null) => {
     setShowRenderOverlay(!!url);
-  }, []);
+  }, [setShowRenderOverlay]);
 
   useEffect(() => {
     onTransitionEndRef.current = (scene: SavedScene, opts?: { skipOverlay?: boolean }) => {
@@ -112,7 +137,7 @@ function App() {
   }, [getEngine, requestRenderOverlay]);
 
   const aiEdit = useAiEdit({
-    activeSceneIdRef: scenes.activeSceneIdRef,
+    getActiveSceneId: () => useAppStore.getState().activeSceneId,
     captureBlob: useCallback(
       () => getEngine()?.captureBlob() ?? Promise.resolve(null),
       [getEngine],
@@ -178,7 +203,7 @@ function App() {
     getEngine()?.removeModel();
     setStats(null);
     setModelHeightOffset(0);
-  }, [modelFile, getEngine]);
+  }, [getEngine, modelFile, setModelHeightOffset, setStats]);
 
   useEffect(() => {
     const engine = getEngine();
@@ -302,7 +327,13 @@ function App() {
         setLocationSelected(true);
       }
     },
-    [getEngine, setEarthInfo],
+    [
+      getEngine,
+      setEarthInfo,
+      setEarthPendingLocation,
+      setError,
+      setLocationSelected,
+    ],
   );
 
   const initGoogleTiles = useCallback(() => {
@@ -337,7 +368,7 @@ function App() {
   useEffect(() => {
     if (terrainLoadPhase !== "frozen" || wizardStep !== "location") return;
     setWizardStep("upload");
-  }, [terrainLoadPhase, wizardStep]);
+  }, [setWizardStep, terrainLoadPhase, wizardStep]);
 
   const handleSaveScene = useCallback(() => {
     const engine = getEngine();
@@ -386,15 +417,6 @@ function App() {
   );
 
   const { editorPhase, gizmoHoverType, flyActive, fps } = engineState;
-  const toggleRenderFeature = useCallback(
-    (key: keyof RenderFeatureSettings) => {
-      setRenderFeatures((current) => ({
-        ...current,
-        [key]: !current[key],
-      }));
-    },
-    [],
-  );
 
   const cursorClass = useMemo(() => {
     if (flyActive) return "cursor-grab";
