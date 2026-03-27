@@ -4,8 +4,6 @@ import { DEFAULT_HEIGHT, DEFAULT_LAT, DEFAULT_LON } from "@/constants";
 import type { EarthPanelInfo, SavedScene, TerrainLoadPhase } from "@/types";
 import { SceneEngine, type SceneEngineState } from "@/engine/SceneEngine";
 
-export type { SceneEngineState };
-
 const DEFAULT_EARTH_INFO: EarthPanelInfo = {
   lat: DEFAULT_LAT.toFixed(5),
   lon: DEFAULT_LON.toFixed(5),
@@ -31,6 +29,8 @@ export function useSceneEngine(opts: {
     editorPhase: "idle",
     gizmoHoverType: "none",
     flyActive: false,
+    orbitTool: "orbit",
+    orbitPanning: false,
     fps: 0,
   });
 
@@ -39,6 +39,7 @@ export function useSceneEngine(opts: {
   const [earthInfo, setEarthInfo] = useState<EarthPanelInfo>(DEFAULT_EARTH_INFO);
   const [tileLoaderReady, setTileLoaderReady] = useState(false);
   const [engineReady, setEngineReady] = useState(false);
+  const [engineVersion, setEngineVersion] = useState(0);
 
   // Stable ref to onTransitionEnd so the engine closure doesn't go stale
   const onTransitionEndRef = useRef(opts.onTransitionEnd);
@@ -47,10 +48,10 @@ export function useSceneEngine(opts: {
   const onModelPositionChangeRef = useRef(opts.onModelPositionChange);
   useEffect(() => { onModelPositionChangeRef.current = opts.onModelPositionChange; }, [opts.onModelPositionChange]);
 
-  // ── Create engine once ────────────────────────────────────────────────────
-  useEffect(() => {
+  const ensureEngine = useCallback(() => {
     const mountNode = opts.mountRef.current;
-    if (!mountNode || engineRef.current) return;
+    if (!mountNode) return null;
+    if (engineRef.current) return engineRef.current;
 
     const engine = new SceneEngine({
       mountNode,
@@ -91,13 +92,18 @@ export function useSceneEngine(opts: {
     setTileLoaderReady(true);
 
     engineRef.current = engine;
+    setEngineVersion((value) => value + 1);
+    return engine;
+  }, [opts.earthDetail, opts.googleApiKey, opts.mountRef]);
 
+  // ── Dispose engine on unmount ─────────────────────────────────────────────
+  useEffect(() => {
     return () => {
-      engine.dispose();
+      if (!engineRef.current) return;
+      engineRef.current.dispose();
       engineRef.current = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opts.mountRef]); // Only re-create if mount node changes (never in practice)
+  }, []);
 
   // ── Prevent browser zoom ───────────────────────────────────────────────────
   useEffect(() => {
@@ -139,6 +145,7 @@ export function useSceneEngine(opts: {
   return {
     engineRef,
     getEngine,
+    ensureEngine,
     engineState,
     terrainLoadPhase,
     terrainLoadProgress,
@@ -146,5 +153,6 @@ export function useSceneEngine(opts: {
     setEarthInfo,
     tileLoaderReady,
     engineReady,
+    engineVersion,
   };
 }

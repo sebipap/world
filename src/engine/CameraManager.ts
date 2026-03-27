@@ -10,7 +10,9 @@ import {
 } from "@/constants";
 import type { SavedScene } from "@/types";
 
-export type FlyState = {
+export type OrbitTool = "orbit" | "hand";
+
+type FlyState = {
   yaw: number;
   pitch: number;
   keys: Set<string>;
@@ -18,7 +20,7 @@ export type FlyState = {
   active: boolean;
 };
 
-export type CameraTransition = {
+type CameraTransition = {
   startTime: number;
   duration: number;
   startPos: THREE.Vector3;
@@ -46,6 +48,8 @@ export class CameraManager extends EventTarget {
 
   private controls: OrbitControls;
   private renderer: THREE.WebGLRenderer;
+  private orbitTool: OrbitTool = "orbit";
+  private orbitPanning = false;
 
   flyState: FlyState | null = null;
   private transition: CameraTransition | null = null;
@@ -57,6 +61,10 @@ export class CameraManager extends EventTarget {
     move: (e: MouseEvent) => void;
     keydown: (e: KeyboardEvent) => void;
     keyup: (e: KeyboardEvent) => void;
+  } | null = null;
+  private _orbitControlHandlers: {
+    start: () => void;
+    end: () => void;
   } | null = null;
 
   constructor(
@@ -72,6 +80,8 @@ export class CameraManager extends EventTarget {
     this.renderer = renderer;
     this.activeCamera = perspCamera;
 
+    this._applyPerspectiveControls();
+    this._bindOrbitControlListeners();
     this._bindFlyInputListeners();
   }
 
@@ -147,6 +157,7 @@ export class CameraManager extends EventTarget {
     controls.update();
 
     this.activeCamera = orthoCamera;
+    this._setOrbitPanning(false);
   }
 
   switchToPerspective(target?: THREE.Vector3) {
@@ -164,22 +175,11 @@ export class CameraManager extends EventTarget {
 
     controls.object = perspCamera;
     controls.target.copy(lookTarget);
-    controls.enableRotate = true;
-    controls.zoomToCursor = false;
-    controls.minPolarAngle = 0;
-    controls.maxPolarAngle = Math.PI / 2;
-    controls.mouseButtons = {
-      LEFT: THREE.MOUSE.ROTATE,
-      MIDDLE: THREE.MOUSE.DOLLY,
-      RIGHT: THREE.MOUSE.PAN,
-    };
-    controls.touches = {
-      ONE: THREE.TOUCH.ROTATE,
-      TWO: THREE.TOUCH.DOLLY_PAN,
-    };
+    this._applyPerspectiveControls();
     controls.update();
 
     this.activeCamera = perspCamera;
+    this._setOrbitPanning(false);
   }
 
   // ── Fly mode ──────────────────────────────────────────────────────────────
@@ -202,7 +202,9 @@ export class CameraManager extends EventTarget {
     this.updatePerspClipPlanes({ minNear: 0.1 });
     this.activeCamera = camera;
     controls.enabled = false;
+    this._setOrbitPanning(false);
 
+    this._emitNavigationStateChanged();
     this.dispatchEvent(new Event("flyModeChanged"));
   }
 
@@ -219,6 +221,7 @@ export class CameraManager extends EventTarget {
     this.updatePerspClipPlanes();
 
     this.controls.enabled = true;
+    this._emitNavigationStateChanged();
     this.dispatchEvent(new Event("flyModeChanged"));
   }
 
@@ -231,6 +234,25 @@ export class CameraManager extends EventTarget {
 
   get isFlyActive() {
     return this.flyState !== null && this.flyState.active;
+  }
+
+  get activeOrbitTool() {
+    return this.orbitTool;
+  }
+
+  get isOrbitPanning() {
+    return this.orbitPanning;
+  }
+
+  setOrbitTool(tool: OrbitTool) {
+    if (this.orbitTool === tool) return;
+
+    this.orbitTool = tool;
+    if (this.controls.object === this.perspCamera) {
+      this._applyPerspectiveControls();
+      this.controls.update();
+    }
+    this._emitNavigationStateChanged();
   }
 
   // ── Scene transitions ─────────────────────────────────────────────────────
@@ -268,9 +290,11 @@ export class CameraManager extends EventTarget {
     if (this.flyState) {
       this.flyState.active = false;
       this.flyState = null;
+      this._emitNavigationStateChanged();
       this.dispatchEvent(new Event("flyModeChanged"));
     }
     controls.enabled = false;
+    this._setOrbitPanning(false);
 
     this.activeCamera = perspCamera;
     controls.object = perspCamera;
@@ -406,6 +430,7 @@ export class CameraManager extends EventTarget {
   // ── Cleanup ───────────────────────────────────────────────────────────────
 
   dispose() {
+    this._unbindOrbitControlListeners();
     this._unbindFlyInputListeners();
   }
 
@@ -445,6 +470,29 @@ export class CameraManager extends EventTarget {
     window.addEventListener("keyup", onKeyUp);
   }
 
+  private _bindOrbitControlListeners() {
+    const onStart = () => {
+      const state = (this.controls as OrbitControls & { state: number }).state;
+      const nextPanning = state === 2 || state === 4 || state === 5;
+      this._setOrbitPanning(nextPanning);
+    };
+    const onEnd = () => {
+      this._setOrbitPanning(false);
+    };
+
+    this._orbitControlHandlers = { start: onStart, end: onEnd };
+    this.controls.addEventListener("start", onStart);
+    this.controls.addEventListener("end", onEnd);
+  }
+
+  private _unbindOrbitControlListeners() {
+    if (!this._orbitControlHandlers) return;
+    const handlers = this._orbitControlHandlers;
+    this.controls.removeEventListener("start", handlers.start);
+    this.controls.removeEventListener("end", handlers.end);
+    this._orbitControlHandlers = null;
+  }
+
   private _unbindFlyInputListeners() {
     if (!this._mouseHandlers) return;
     const h = this._mouseHandlers;
@@ -454,5 +502,46 @@ export class CameraManager extends EventTarget {
     window.removeEventListener("keydown", h.keydown);
     window.removeEventListener("keyup", h.keyup);
     this._mouseHandlers = null;
+  }
+
+  private _applyPerspectiveControls() {
+    const controls = this.controls;
+
+    controls.enableRotate = true;
+    controls.zoomToCursor = false;
+    controls.minPolarAngle = 0;
+    controls.maxPolarAngle = Math.PI / 2;
+    controls.mouseButtons =
+      this.orbitTool === "hand"
+        ? {
+            LEFT: THREE.MOUSE.PAN,
+            MIDDLE: THREE.MOUSE.DOLLY,
+            RIGHT: THREE.MOUSE.ROTATE,
+          }
+        : {
+            LEFT: THREE.MOUSE.ROTATE,
+            MIDDLE: THREE.MOUSE.DOLLY,
+            RIGHT: THREE.MOUSE.PAN,
+          };
+    controls.touches =
+      this.orbitTool === "hand"
+        ? {
+            ONE: THREE.TOUCH.PAN,
+            TWO: THREE.TOUCH.DOLLY_PAN,
+          }
+        : {
+            ONE: THREE.TOUCH.ROTATE,
+            TWO: THREE.TOUCH.DOLLY_PAN,
+          };
+  }
+
+  private _setOrbitPanning(next: boolean) {
+    if (this.orbitPanning === next) return;
+    this.orbitPanning = next;
+    this._emitNavigationStateChanged();
+  }
+
+  private _emitNavigationStateChanged() {
+    this.dispatchEvent(new Event("navigationStateChanged"));
   }
 }

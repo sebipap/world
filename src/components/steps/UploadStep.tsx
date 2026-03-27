@@ -1,3 +1,4 @@
+import { Badge } from "@/components/ui/badge";
 import type { EditorPhase } from "@/types";
 
 type Props = {
@@ -9,16 +10,10 @@ export function UploadStep({ editorPhase }: Props) {
     <>
       {/* Gizmo hint — shown while actively placing the model */}
       {editorPhase === "placing_building" && (
-        <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10 pointer-events-none">
-          <div
-            className="rounded-[3px] px-4 py-2 text-[12px] font-semibold text-[#e0e0e0]"
-            style={{
-              background: "rgba(45,45,45,0.92)",
-              border: "1px solid #4a4a4a",
-            }}
-          >
+        <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-10 pointer-events-none sm:bottom-5">
+          <Badge variant="outline" className="bg-background/90 px-4 py-2 text-xs shadow-lg backdrop-blur-md">
             Drag to move · corners scale · red handle rotates
-          </div>
+          </Badge>
         </div>
       )}
     </>

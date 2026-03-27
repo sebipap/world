@@ -25,12 +25,8 @@ type Updater<T> = T | ((current: T) => T);
 type AppStore = {
   wizardStep: WizardStep;
   setWizardStep: (value: Updater<WizardStep>) => void;
-  sidebarActiveId: string;
-  setSidebarActiveId: (value: Updater<string>) => void;
-  sidebarCollapsed: boolean;
-  setSidebarCollapsed: (value: Updater<boolean>) => void;
-  locationSelected: boolean;
-  setLocationSelected: (value: Updater<boolean>) => void;
+  settingsModalOpen: boolean;
+  setSettingsModalOpen: (value: Updater<boolean>) => void;
   error: string;
   setError: (value: Updater<string>) => void;
   modelFile: File | null;
@@ -60,6 +56,7 @@ type AppStore = {
   setBloomIntensity: (value: Updater<number>) => void;
   sunRotation: number;
   setSunRotation: (value: number) => void;
+  setSunRotationBase: (value: number) => void;
   sceneBackgroundColor: string;
   setSceneBackgroundColor: (value: Updater<string>) => void;
   fogEnabled: boolean;
@@ -76,11 +73,13 @@ type AppStore = {
   setHdriBlur: (value: Updater<number>) => void;
   hdriRotation: number;
   setHdriRotation: (value: number) => void;
+  setHdriRotationBase: (value: number) => void;
   linkedRotation: number;
   setLinkedRotation: (value: number) => void;
   toneMappingExposure: number;
   setToneMappingExposure: (value: Updater<number>) => void;
   savedScenes: SavedScene[];
+  setSavedScenes: (value: Updater<SavedScene[]>) => void;
   activeSceneId: string | null;
   editingSceneId: string | null;
   editingSceneName: string;
@@ -120,20 +119,10 @@ export const useAppStore = create<AppStore>((set) => ({
   wizardStep: "location",
   setWizardStep: (value) =>
     set((state) => ({ wizardStep: applyUpdater(state.wizardStep, value) })),
-  sidebarActiveId: "location",
-  setSidebarActiveId: (value) =>
+  settingsModalOpen: false,
+  setSettingsModalOpen: (value) =>
     set((state) => ({
-      sidebarActiveId: applyUpdater(state.sidebarActiveId, value),
-    })),
-  sidebarCollapsed: false,
-  setSidebarCollapsed: (value) =>
-    set((state) => ({
-      sidebarCollapsed: applyUpdater(state.sidebarCollapsed, value),
-    })),
-  locationSelected: false,
-  setLocationSelected: (value) =>
-    set((state) => ({
-      locationSelected: applyUpdater(state.locationSelected, value),
+      settingsModalOpen: applyUpdater(state.settingsModalOpen, value),
     })),
   error: "",
   setError: (value) => set((state) => ({ error: applyUpdater(state.error, value) })),
@@ -190,6 +179,10 @@ export const useAppStore = create<AppStore>((set) => ({
     })),
   sunRotation: DEFAULT_SUN_ROTATION,
   setSunRotation: (value) => set({ sunRotation: normalizeDegrees(value) }),
+  setSunRotationBase: (value) =>
+    set((state) => ({
+      sunRotation: normalizeDegrees(value + state.linkedRotation),
+    })),
   sceneBackgroundColor: DEFAULT_SCENE_BACKGROUND_COLOR,
   setSceneBackgroundColor: (value) =>
     set((state) => ({
@@ -217,6 +210,10 @@ export const useAppStore = create<AppStore>((set) => ({
     set((state) => ({ hdriBlur: applyUpdater(state.hdriBlur, value) })),
   hdriRotation: DEFAULT_HDRI_ROTATION,
   setHdriRotation: (value) => set({ hdriRotation: normalizeDegrees(value) }),
+  setHdriRotationBase: (value) =>
+    set((state) => ({
+      hdriRotation: normalizeDegrees(value + state.linkedRotation),
+    })),
   linkedRotation: 0,
   setLinkedRotation: (value) =>
     set((state) => {
@@ -239,6 +236,10 @@ export const useAppStore = create<AppStore>((set) => ({
       toneMappingExposure: applyUpdater(state.toneMappingExposure, value),
     })),
   savedScenes: [],
+  setSavedScenes: (value) =>
+    set((state) => ({
+      savedScenes: applyUpdater(state.savedScenes, value),
+    })),
   activeSceneId: null,
   editingSceneId: null,
   editingSceneName: "",

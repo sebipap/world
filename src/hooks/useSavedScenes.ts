@@ -9,6 +9,7 @@ export function useSavedScenes() {
   return useAppStore(
     useShallow((state) => ({
       savedScenes: state.savedScenes,
+      setSavedScenes: state.setSavedScenes,
       activeSceneId: state.activeSceneId,
       editingSceneId: state.editingSceneId,
       editingSceneName: state.editingSceneName,

@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { MinimalisticMagnifier, Refresh } from "@solar-icons/react";
+import { IconLoader2, IconSearch } from "@tabler/icons-react";
+
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { cn } from "@/lib/utils";
 
 declare global {
   interface Window {
@@ -12,10 +16,16 @@ declare global {
 interface PlacesAutocompleteProps {
   apiKey: string;
   onPlaceSelect: (lat: number, lng: number, address: string) => void;
-  /** Called after a place is successfully geocoded — use to trigger terrain setup */
-  onSubmit?: () => void;
-  /** Apply Blender-style dark theme instead of the default viewer-input style */
-  blenderStyle?: boolean;
+  /** Called after a place is successfully geocoded. */
+  onSubmit?: (place: ResolvedPlace) => void;
+  variant?: "default" | "topbar";
+  placeholder?: string;
+}
+
+export interface ResolvedPlace {
+  lat: number;
+  lng: number;
+  address: string;
 }
 
 function loadMapsApi(apiKey: string): Promise<void> {
@@ -53,7 +63,8 @@ export function PlacesAutocomplete({
   apiKey,
   onPlaceSelect,
   onSubmit,
-  blenderStyle = false,
+  variant = "default",
+  placeholder = "Search for an address or location...",
 }: PlacesAutocompleteProps) {
   const [inputValue, setInputValue] = useState("");
   const [predictions, setPredictions] = useState<
@@ -66,6 +77,7 @@ export function PlacesAutocomplete({
     useRef<google.maps.places.AutocompleteService | null>(null);
   const geocoderRef = useRef<google.maps.Geocoder | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const topbarStyle = variant === "topbar";
   // Track whether we should call onSubmit after the next geocode completes
   const submitAfterGeocodeRef = useRef(false);
   // Keep a stable ref to onSubmit so the geocode callback always has the latest version
@@ -120,60 +132,59 @@ export function PlacesAutocomplete({
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const handlePredictionClick = (
-    prediction: google.maps.places.AutocompletePrediction,
+  const submitResolvedPlace = (place: ResolvedPlace) => {
+    onPlaceSelect(place.lat, place.lng, place.address);
+    if (submitAfterGeocodeRef.current) {
+      onSubmitRef.current?.(place);
+    }
+    submitAfterGeocodeRef.current = false;
+  };
+
+  const geocodeRequest = (
+    request: { placeId?: string; address?: string },
+    displayValue: string,
     shouldSubmit = false,
   ) => {
     if (!geocoderRef.current) return;
 
-    setInputValue(prediction.description);
+    setInputValue(displayValue);
     setShowPredictions(false);
     setIsLoading(true);
-    // Mark whether to call onSubmit after geocode
     submitAfterGeocodeRef.current = shouldSubmit;
 
     geocoderRef.current.geocode(
-      { placeId: prediction.place_id },
+      request,
       (results, status) => {
         setIsLoading(false);
         if (status === "OK" && results?.[0]) {
           const location = results[0].geometry.location;
-          onPlaceSelect(
-            location.lat(),
-            location.lng(),
-            results[0].formatted_address,
-          );
-          // If we should submit (Enter or click from dropdown), call onSubmit
-          if (submitAfterGeocodeRef.current && onSubmitRef.current) {
-            // Small delay so that the parent state update from onPlaceSelect settles
-            // and the ref is updated to the latest initGoogleTiles callback
-            setTimeout(() => {
-              onSubmitRef.current?.();
-            }, 80);
-          }
-          submitAfterGeocodeRef.current = false;
+          submitResolvedPlace({
+            lat: location.lat(),
+            lng: location.lng(),
+            address: results[0].formatted_address,
+          });
+          return;
         }
+        submitAfterGeocodeRef.current = false;
       },
     );
   };
 
-  const inputClass = blenderStyle
-    ? "h-[26px] w-full rounded-[3px] px-2 text-[12px] text-[#e0e0e0] outline-none transition placeholder:text-[#666666] focus:bg-[#505050]"
-    : "viewer-input pr-10";
-
-  const inputStyle = blenderStyle
-    ? {
-        background: "#404040",
-        border: "1px solid #4a4a4a",
-        boxShadow: "inset 0 1px 0 0 rgba(0,0,0,0.35)",
-        color: "#e0e0e0",
-      }
-    : undefined;
+  const handlePredictionClick = (
+    prediction: google.maps.places.AutocompletePrediction,
+    shouldSubmit = false,
+  ) => {
+    geocodeRequest(
+      { placeId: prediction.place_id },
+      prediction.description,
+      shouldSubmit,
+    );
+  };
 
   return (
     <div ref={containerRef} className="relative w-full">
       <div className="relative">
-        <input
+        <Input
           type="text"
           value={inputValue}
           onChange={(event) => setInputValue(event.target.value)}
@@ -182,66 +193,53 @@ export function PlacesAutocomplete({
             if (event.key === "Enter") {
               event.preventDefault();
               if (predictions.length > 0) {
-                // Select first prediction and submit
                 handlePredictionClick(predictions[0], true);
-              } else if (inputValue.trim() && onSubmit) {
-                // No predictions yet but user pressed Enter — just submit
-                onSubmit();
+              } else if (inputValue.trim()) {
+                geocodeRequest(
+                  { address: inputValue.trim() },
+                  inputValue.trim(),
+                  true,
+                );
               }
             }
             if (event.key === "Escape") {
               setShowPredictions(false);
             }
           }}
-          placeholder="Search for an address or location…"
-          className={inputClass}
-          style={inputStyle}
+          placeholder={placeholder}
+          className={cn(
+            "pr-10 shadow-none",
+            topbarStyle && "h-10 bg-background/95",
+          )}
         />
-        {!blenderStyle && (
-          <span className="pointer-events-none absolute top-1/2 right-3 flex h-4 w-4 -translate-y-1/2 items-center justify-center text-[#9a9a9a]">
-            {isLoading ? (
-              <Refresh className="h-4 w-4 animate-spin" />
-            ) : (
-              <MinimalisticMagnifier className="h-4 w-4" />
-            )}
-          </span>
-        )}
+        <span className="pointer-events-none absolute top-1/2 right-3 flex h-4 w-4 -translate-y-1/2 items-center justify-center text-muted-foreground">
+          {isLoading ? (
+            <IconLoader2 className="h-4 w-4 animate-spin" stroke={1.9} />
+          ) : (
+            <IconSearch className="h-4 w-4" stroke={1.9} />
+          )}
+        </span>
       </div>
 
       {showPredictions && predictions.length > 0 && (
-        <div
-          className="absolute top-[calc(100%+2px)] right-0 left-0 z-50 overflow-y-auto rounded-[3px] p-0.5"
-          style={{
-            maxHeight: 240,
-            background: blenderStyle ? "#2d2d2d" : "rgba(30,30,32,0.97)",
-            border: blenderStyle ? "1px solid #4a4a4a" : undefined,
-            boxShadow: "0 8px 32px rgba(0,0,0,0.5)",
-          }}
-        >
+        <Card className="absolute left-0 right-0 top-[calc(100%+8px)] z-50 max-h-60 overflow-y-auto p-1 shadow-xl">
           {predictions.map((prediction) => (
             <button
               key={prediction.place_id}
               type="button"
-              className="flex w-full flex-col gap-0.5 rounded-[3px] border-0 bg-transparent px-2 py-1.5 text-left transition"
-              style={{ background: "transparent" }}
-              onMouseEnter={(e) => {
-                (e.currentTarget as HTMLButtonElement).style.background = "rgba(255,255,255,0.07)";
-              }}
-              onMouseLeave={(e) => {
-                (e.currentTarget as HTMLButtonElement).style.background = "transparent";
-              }}
+              className="flex w-full flex-col gap-0.5 rounded-none px-3 py-2 text-left transition hover:bg-accent"
               onMouseDown={(event) => event.preventDefault()}
               onClick={() => handlePredictionClick(prediction, true)}
             >
-              <span className="text-[12px] text-[#e0e0e0]">
+              <span className="text-sm font-medium text-foreground">
                 {prediction.structured_formatting.main_text}
               </span>
-              <span className="text-[10px]" style={{ color: "#9a9a9a" }}>
+              <span className="text-xs text-muted-foreground">
                 {prediction.structured_formatting.secondary_text}
               </span>
             </button>
           ))}
-        </div>
+        </Card>
       )}
     </div>
   );

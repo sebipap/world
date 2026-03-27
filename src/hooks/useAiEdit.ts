@@ -28,7 +28,7 @@ export function useAiEdit({
     new Set(),
   );
   const [aiEditError, setAiEditError] = useState<string | null>(null);
-  const [aiEditPanelOpen, setAiEditPanelOpen] = useState(true);
+  const [aiEditPanelOpen, setAiEditPanelOpen] = useState(false);
 
   const generateAiEdit = useCallback(
     async (prompt: string) => {

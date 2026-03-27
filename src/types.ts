@@ -1,8 +1,33 @@
-import type * as THREE from "three";
-
 export type ModelStats = {
   meshes: number;
   materials: number;
+};
+
+export type Vec3 = {
+  x: number;
+  y: number;
+  z: number;
+};
+
+export type ModelPlacement = {
+  position: Vec3;
+  rotation: Vec3;
+  scale: Vec3;
+};
+
+export type ObjectAsset = {
+  id: string;
+  name: string;
+  stats: ModelStats;
+  instanceCount: number;
+  thumbnailImageUrl?: string;
+  modelFile?: File;
+  supportFiles?: File[];
+};
+
+export type PlacedObject = {
+  id: string;
+  assetId: string;
 };
 
 export type RenderFeatureSettings = {
@@ -12,24 +37,6 @@ export type RenderFeatureSettings = {
   antialiasEnabled: boolean;
   shadowsEnabled: boolean;
   autoShadowFramingEnabled: boolean;
-};
-
-export type MaterialPresetId = "original" | "leaking012a";
-
-export type ModelMaterialSlot = {
-  id: string;
-  meshName: string;
-  materialName: string;
-  slotIndex: number;
-};
-
-export type ModelMaterialSettings = {
-  roughness: number;
-  metalness: number;
-  envMapIntensity: number;
-  normalScale: number;
-  displacementScale: number;
-  textureRepeat: number;
 };
 
 export type EarthPanelInfo = {
@@ -48,15 +55,11 @@ export type EditorPhase =
 
 export type GizmoAction = "none" | "move" | "move_z" | "scale" | "rotate";
 
-export type PolygonPointerAction = "none" | "move_vertex";
-
-export type TerrainTextureType = "concrete" | "grass" | "plain";
-
 export type SavedScene = {
   id: string;
   name: string;
-  position: { x: number; y: number; z: number };
-  target: { x: number; y: number; z: number };
+  position: Vec3;
+  target: Vec3;
   isOrtho: boolean;
   orthoZoom?: number;
   fov?: number;
@@ -70,12 +73,6 @@ export type SavedScene = {
   thumbnailImageUrl?: string;
   /** URL of the nano-banana render associated with this scene */
   renderImageUrl?: string;
-};
-
-export type TerrainMaskUniforms = {
-  uTerrainMaskEnabled: { value: number };
-  uTerrainMaskVertexCount: { value: number };
-  uTerrainMaskVertices: { value: THREE.Vector2[] };
 };
 
 export type WizardStep = "location" | "upload" | "scene";

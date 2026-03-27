@@ -10,9 +10,9 @@
  *   </BlenderSidebar>
  */
 import type { ReactNode } from "react";
-import { AltArrowLeft, AltArrowRight } from "@solar-icons/react";
+import { IconChevronLeft, IconChevronRight } from "@tabler/icons-react";
 
-export interface SidebarItem {
+interface SidebarItem {
   id: string;
   label: string;
   icon: ReactNode;
@@ -83,9 +83,9 @@ export function BlenderSidebar({
           }
         >
           {collapsed ? (
-            <AltArrowRight className="h-3 w-3" />
+            <IconChevronRight className="h-3 w-3" stroke={1.9} />
           ) : (
-            <AltArrowLeft className="h-3 w-3" />
+            <IconChevronLeft className="h-3 w-3" stroke={1.9} />
           )}
         </button>
 
@@ -211,7 +211,7 @@ export function SidebarSection({
         }
       >
         <div className="flex items-center gap-1.5">
-          <AltArrowRight
+          <IconChevronRight
             className="h-2.5 w-2.5 shrink-0 transition-transform"
             style={{
               color: "#9a9a9a",
@@ -228,27 +228,6 @@ export function SidebarSection({
         {action}
       </button>
       {open && <div className="pb-2 flex flex-col gap-2 px-3">{children}</div>}
-    </div>
-  );
-}
-
-/** A simple labelled row (label left, value right) */
-export function SidebarRow({
-  label,
-  children,
-}: {
-  label: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="flex items-start justify-between gap-2">
-      <span
-        className="min-w-0 text-[11px] leading-tight"
-        style={{ color: "#9a9a9a" }}
-      >
-        {label}
-      </span>
-      <div className="flex-1 min-w-0">{children}</div>
     </div>
   );
 }

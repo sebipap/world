@@ -22,19 +22,11 @@ export const WGS84_A = 6378137.0;
 export const WGS84_E2 = 0.006694379990141316;
 export const DEG2RAD = Math.PI / 180;
 
-export const POLYGON_EDGE_INSERT_THRESHOLD = 10;
-export const POLYGON_CLOSE_THRESHOLD_PX = 12;
-export const MODEL_Z_NUDGE_STEP = 5;
-export const MODEL_Z_NUDGE_FINE = 0.5;
-export const TERRAIN_MASK_MAX_VERTICES = 32;
-
 export const ORTHO_CAMERA_HEIGHT = 8_000;
 export const RAYCASTER_FAR = 100_000;
 export const FLY_LOOK_SENSITIVITY = 0.004;
 export const TILE_DOWNLOAD_CONCURRENCY = 32;
-export const TILE_CACHE_SIZE = 300;
 export const TILE_REQUEST_TIMEOUT_MS = 8_000;
-export const ACES_COMPENSATION_FACTOR = 2.4;
 export const PLACEMENT_CAMERA_HEIGHT = 250;
 
 /* ── Static terrain loading ─────────────────────────────────── */
@@ -69,15 +61,3 @@ export const AUTO_CAMERA_OFFSET = 200;
 
 /** Raycast origin height for terrain height queries (metres) */
 export const TERRAIN_RAYCAST_HEIGHT = 20_000;
-
-/* ── 4-viewport placement mode ─────────────────────────────── */
-
-/** Half-extent of the clipping box around the model during placement (metres).
- *  A value of 50 gives a 100 m × 100 m visible region. */
-export const PLACEMENT_CLIP_RADIUS = 50;
-
-/** Padding factor for ortho frustum in placement viewports */
-export const PLACEMENT_ORTHO_PADDING = 1.4;
-
-/** Gap between viewports in pixels */
-export const VIEWPORT_GAP = 2;

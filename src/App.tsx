@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
-import { DownloadMinimalistic, Eye } from "@solar-icons/react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { IconRotate3d } from "@tabler/icons-react";
 import * as THREE from "three";
-import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { useShallow } from "zustand/react/shallow";
 
-import { AppSidebar } from "@/components/AppSidebar";
+import type { ResolvedPlace } from "@/components/PlacesAutocomplete";
+import { ViewerAiRenderPanel } from "@/components/ViewerAiRenderPanel";
+import { ViewerObjectsPanel } from "@/components/ViewerObjectsPanel";
+import { ViewerScenesPanel } from "@/components/ViewerScenesPanel";
+import { ViewerSettingsModal } from "@/components/ViewerSettingsModal";
+import { ViewerTopbar } from "@/components/ViewerTopbar";
 import { LocationStep } from "@/components/steps/LocationStep";
 import { UploadStep } from "@/components/steps/UploadStep";
 import { SceneStep } from "@/components/steps/SceneStep";
@@ -13,80 +17,70 @@ import { useSceneEngine } from "@/hooks/useSceneEngine";
 import { useAiEdit } from "@/hooks/useAiEdit";
 import { useHdriSettings } from "@/hooks/useHdriSettings";
 import { useSavedScenes } from "@/hooks/useSavedScenes";
-import { applyEarthTransform, getFileMaps } from "@/lib/geo";
+import { loadProject, saveProject } from "@/lib/doualaProject";
+import { applyEarthTransform } from "@/lib/geo";
 import { useAppStore } from "@/store/appStore";
-import type { SavedScene } from "@/types";
+import { Button } from "@/components/ui/button";
+import type { ObjectAsset, PlacedObject, SavedScene } from "@/types";
+
+type PendingProjectFinalize = {
+  activeScene: SavedScene | null;
+  hasObjects: boolean;
+  shouldWaitForTerrain: boolean;
+  hasLocation: boolean;
+};
 
 function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const objectInputRef = useRef<HTMLInputElement | null>(null);
+  const projectInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingProjectFinalizeRef = useRef<PendingProjectFinalize | null>(null);
+  const [locationPickerOpen, setLocationPickerOpen] = useState(false);
+  const [objectsPanelOpen, setObjectsPanelOpen] = useState(false);
+  const [downloadInProgress, setDownloadInProgress] = useState(false);
+  const [saveProjectInProgress, setSaveProjectInProgress] = useState(false);
+  const [loadProjectInProgress, setLoadProjectInProgress] = useState(false);
+  const [objectAssets, setObjectAssets] = useState<ObjectAsset[]>([]);
+  const [placedObjects, setPlacedObjects] = useState<PlacedObject[]>([]);
+  const [activePlacedObjectId, setActivePlacedObjectId] = useState<string | null>(
+    null,
+  );
   const googleApiKey = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || "").trim();
   const {
     wizardStep,
     setWizardStep,
-    sidebarActiveId,
-    setSidebarActiveId,
-    sidebarCollapsed,
-    setSidebarCollapsed,
-    locationSelected,
-    setLocationSelected,
+    settingsModalOpen,
+    setSettingsModalOpen,
     error,
     setError,
-    modelFile,
-    setModelFile,
-    supportFiles,
-    setSupportFiles,
-    stats,
-    setStats,
     flyFov,
     setFlyFov,
-    modelHeightOffset,
-    setModelHeightOffset,
     showRenderOverlay,
     setShowRenderOverlay,
     earthPendingLocation,
     setEarthPendingLocation,
     renderFeatures,
+    setRenderFeatures,
     toggleRenderFeature,
   } = useAppStore(
     useShallow((state) => ({
       wizardStep: state.wizardStep,
       setWizardStep: state.setWizardStep,
-      sidebarActiveId: state.sidebarActiveId,
-      setSidebarActiveId: state.setSidebarActiveId,
-      sidebarCollapsed: state.sidebarCollapsed,
-      setSidebarCollapsed: state.setSidebarCollapsed,
-      locationSelected: state.locationSelected,
-      setLocationSelected: state.setLocationSelected,
+      settingsModalOpen: state.settingsModalOpen,
+      setSettingsModalOpen: state.setSettingsModalOpen,
       error: state.error,
       setError: state.setError,
-      modelFile: state.modelFile,
-      setModelFile: state.setModelFile,
-      supportFiles: state.supportFiles,
-      setSupportFiles: state.setSupportFiles,
-      stats: state.stats,
-      setStats: state.setStats,
       flyFov: state.flyFov,
       setFlyFov: state.setFlyFov,
-      modelHeightOffset: state.modelHeightOffset,
-      setModelHeightOffset: state.setModelHeightOffset,
       showRenderOverlay: state.showRenderOverlay,
       setShowRenderOverlay: state.setShowRenderOverlay,
       earthPendingLocation: state.earthPendingLocation,
       setEarthPendingLocation: state.setEarthPendingLocation,
       renderFeatures: state.renderFeatures,
+      setRenderFeatures: state.setRenderFeatures,
       toggleRenderFeature: state.toggleRenderFeature,
     })),
   );
-
-  useEffect(() => {
-    const stepToPanel = {
-      location: "location",
-      upload: "model",
-      scene: "camera",
-    };
-    setSidebarActiveId(stepToPanel[wizardStep]);
-  }, [setSidebarActiveId, wizardStep]);
-  const cleanupUrlsRef = useRef<string[]>([]);
   const earthDetail = 0.5;
   const sceneCounter = useRef(0);
 
@@ -99,11 +93,12 @@ function App() {
 
   const {
     getEngine,
+    ensureEngine,
     engineState,
     terrainLoadPhase,
-    earthInfo,
     setEarthInfo,
     engineReady,
+    engineVersion,
   } = useSceneEngine({
     mountRef,
     googleApiKey,
@@ -114,21 +109,24 @@ function App() {
       },
       [],
     ),
-    onModelPositionChange: useCallback((heightOffset: number) => {
-      setModelHeightOffset(Math.round(heightOffset * 10) / 10);
-    }, [setModelHeightOffset]),
   });
 
   const hideRenderOverlay = useCallback(() => {
     setShowRenderOverlay(false);
   }, [setShowRenderOverlay]);
 
-  const requestRenderOverlay = useCallback((url: string | null) => {
-    setShowRenderOverlay(!!url);
-  }, [setShowRenderOverlay]);
+  const requestRenderOverlay = useCallback(
+    (url: string | null) => {
+      setShowRenderOverlay(!!url);
+    },
+    [setShowRenderOverlay],
+  );
 
   useEffect(() => {
-    onTransitionEndRef.current = (scene: SavedScene, opts?: { skipOverlay?: boolean }) => {
+    onTransitionEndRef.current = (
+      scene: SavedScene,
+      opts?: { skipOverlay?: boolean },
+    ) => {
       getEngine()?.applySceneImmediate(scene, opts);
       if (!opts?.skipOverlay && scene.renderImageUrl) {
         requestRenderOverlay(scene.renderImageUrl);
@@ -148,7 +146,7 @@ function App() {
 
   useEffect(() => {
     getEngine()?.setShowRenderOverlay(showRenderOverlay);
-  }, [showRenderOverlay, getEngine]);
+  }, [engineVersion, showRenderOverlay, getEngine]);
 
   useEffect(() => {
     getEngine()?.applyHdriSettings({
@@ -166,6 +164,7 @@ function App() {
     hdri.hdriIntensity,
     hdri.hdriBlur,
     hdri.hdriRotation,
+    engineVersion,
     getEngine,
   ]);
 
@@ -176,133 +175,30 @@ function App() {
       near: hdri.fogNear,
       far: hdri.fogFar,
     });
-  }, [hdri.fogEnabled, hdri.fogColor, hdri.fogNear, hdri.fogFar, getEngine]);
+  }, [hdri.fogEnabled, hdri.fogColor, hdri.fogNear, hdri.fogFar, engineVersion, getEngine]);
 
   useEffect(() => {
     getEngine()?.setToneMappingExposure(hdri.toneMappingExposure);
-  }, [hdri.toneMappingExposure, getEngine]);
+  }, [hdri.toneMappingExposure, engineVersion, getEngine]);
 
   useEffect(() => {
     getEngine()?.setBloomIntensity(hdri.bloomIntensity);
-  }, [hdri.bloomIntensity, getEngine]);
+  }, [hdri.bloomIntensity, engineVersion, getEngine]);
 
   useEffect(() => {
     getEngine()?.setSunRotation(hdri.sunRotation);
-  }, [hdri.sunRotation, getEngine]);
+  }, [hdri.sunRotation, engineVersion, getEngine]);
 
   useEffect(() => {
     getEngine()?.applyRenderFeatureSettings(renderFeatures);
-  }, [getEngine, renderFeatures]);
+  }, [engineVersion, getEngine, renderFeatures]);
 
   useEffect(() => {
     getEngine()?.cameraManager.setFlyFov(flyFov);
-  }, [flyFov, getEngine]);
+  }, [flyFov, engineVersion, getEngine]);
 
-  useEffect(() => {
-    if (modelFile) return;
-    getEngine()?.removeModel();
-    setStats(null);
-    setModelHeightOffset(0);
-  }, [getEngine, modelFile, setModelHeightOffset, setStats]);
-
-  useEffect(() => {
-    const engine = getEngine();
-    if (!modelFile || !engine) return undefined;
-
-    const scene = engine.scene;
-    const loader = new GLTFLoader();
-    const urlMap = getFileMaps(modelFile, supportFiles);
-
-    cleanupUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
-    cleanupUrlsRef.current = [];
-
-    loader.manager.setURLModifier((url) => {
-      const normalized = url.replace(/^\.\//, "");
-      const matched =
-        urlMap.get(url) ||
-        urlMap.get(normalized) ||
-        urlMap.get(decodeURIComponent(normalized));
-      if (!matched) return url;
-      const objectUrl = URL.createObjectURL(matched);
-      cleanupUrlsRef.current.push(objectUrl);
-      return objectUrl;
-    });
-
-    const gatherStats = (root: THREE.Object3D) => {
-      let materials = 0;
-      let meshes = 0;
-
-      root.traverse((child) => {
-        const mesh = child as THREE.Mesh;
-        if (!mesh.isMesh) return;
-        meshes += 1;
-        const material = mesh.material;
-        materials += Array.isArray(material) ? material.length : 1;
-      });
-
-      return { meshes, materials };
-    };
-
-    const readFile = async () => {
-      setError("");
-
-      try {
-        const data = await modelFile.arrayBuffer();
-        const isBinary = modelFile.name.toLowerCase().endsWith(".glb");
-
-        loader.parse(
-          isBinary ? data : new TextDecoder().decode(data),
-          "./",
-          (gltf) => {
-            engine.removeModel();
-            const model = gltf.scene || gltf.scenes?.[0];
-            if (!model) {
-              setError("No scene data found in this file.");
-              return;
-            }
-
-            model.updateMatrixWorld(true);
-            const box = new THREE.Box3().setFromObject(model);
-            const center = box.getCenter(new THREE.Vector3());
-            model.position.set(-center.x, -box.min.y, -center.z);
-            model.updateMatrixWorld(true);
-
-            const wrapper = new THREE.Group();
-            wrapper.name = "model-placement-wrapper";
-            wrapper.add(model);
-            wrapper.position.set(0, 0, 0);
-
-            scene.add(wrapper);
-            engine.modelWrapper = wrapper;
-            engine.rawModel = model;
-            engine.refreshModelMaterials();
-
-            setStats(gatherStats(model));
-            engine.enterPlacingBuilding();
-          },
-          (parseError) => {
-            setStats(null);
-            setError(parseError.message || "Unable to parse this model.");
-          },
-        );
-      } catch (loadError) {
-        const typedError = loadError as Error;
-        setStats(null);
-        setError(typedError.message || "Unable to read this file.");
-      }
-    };
-
-    readFile();
-
-    return () => {
-      cleanupUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
-      cleanupUrlsRef.current = [];
-      loader.manager.setURLModifier(undefined);
-    };
-  }, [modelFile, supportFiles, getEngine]);
-
-  const navigateToLocation = useCallback(
-    (lat: number, lng: number, address?: string) => {
+  const handlePendingPlaceSelect = useCallback(
+    (lat: number, lng: number, _address?: string) => {
       setEarthPendingLocation({ lat, lng });
       setError("");
       setEarthInfo((current) => ({
@@ -310,6 +206,13 @@ function App() {
         lat: lat.toFixed(5),
         lon: lng.toFixed(5),
       }));
+    },
+    [setEarthInfo, setEarthPendingLocation, setError],
+  );
+
+  const navigateToLocation = useCallback(
+    (lat: number, lng: number, address?: string) => {
+      handlePendingPlaceSelect(lat, lng, address);
 
       const engine = getEngine();
       if (engine?.tileManager.tiles) {
@@ -322,53 +225,62 @@ function App() {
           altitude: `${Math.round(DEFAULT_HEIGHT)} m`,
         }));
       }
-
-      if (address) {
-        setLocationSelected(true);
-      }
     },
-    [
-      getEngine,
-      setEarthInfo,
-      setEarthPendingLocation,
-      setError,
-      setLocationSelected,
-    ],
+    [getEngine, handlePendingPlaceSelect, setEarthInfo],
   );
 
-  const initGoogleTiles = useCallback(() => {
-    const engine = getEngine();
-    if (!engine) return;
-    if (!googleApiKey) {
-      setError("Set VITE_GOOGLE_MAPS_API_KEY in .env to enable Google Earth.");
-      return;
-    }
+  const initGoogleTiles = useCallback(
+    (place?: ResolvedPlace, detailOverride?: number) => {
+      const engine = ensureEngine();
+      if (!engine) return;
+      if (!googleApiKey) {
+        setError(
+          "Set VITE_GOOGLE_MAPS_API_KEY in .env to enable Google Earth.",
+        );
+        return;
+      }
 
-    const lat = earthPendingLocation?.lat ?? DEFAULT_LAT;
-    const lon = earthPendingLocation?.lng ?? DEFAULT_LON;
+      const lat = place?.lat ?? earthPendingLocation?.lat ?? DEFAULT_LAT;
+      const lon = place?.lng ?? earthPendingLocation?.lng ?? DEFAULT_LON;
 
-    engine.tileManager.init(lat, lon, earthDetail);
-    engine.resetEarthCamera(DEFAULT_HEIGHT);
+      engine.tileManager.init(lat, lon, detailOverride ?? earthDetail);
+      engine.resetEarthCamera(DEFAULT_HEIGHT);
 
-    const controls = (
-      engine.cameraManager as unknown as { controls?: { enabled: boolean } }
-    ).controls;
-    if (controls) controls.enabled = false;
-  }, [earthDetail, earthPendingLocation, getEngine, googleApiKey]);
+      const controls = (
+        engine.cameraManager as unknown as { controls?: { enabled: boolean } }
+      ).controls;
+      if (controls) controls.enabled = false;
+      setLocationPickerOpen(false);
+    },
+    [earthDetail, earthPendingLocation, ensureEngine, googleApiKey, setError],
+  );
 
-  const handleEarthNavigate = useCallback(() => {
-    if (!earthPendingLocation) {
-      setError("Select a location from the address search.");
-      return;
-    }
+  const handleEarthNavigate = useCallback(
+    (place?: ResolvedPlace) => {
+      const target = place ?? earthPendingLocation;
+      if (!target) {
+        setError("Select a location from the address search.");
+        return;
+      }
 
-    navigateToLocation(earthPendingLocation.lat, earthPendingLocation.lng);
-  }, [earthPendingLocation, navigateToLocation]);
+      navigateToLocation(target.lat, target.lng, place?.address);
+      setLocationPickerOpen(false);
+    },
+    [earthPendingLocation, navigateToLocation, setError],
+  );
 
-  useEffect(() => {
-    if (terrainLoadPhase !== "frozen" || wizardStep !== "location") return;
-    setWizardStep("upload");
-  }, [setWizardStep, terrainLoadPhase, wizardStep]);
+  const handleLocationSubmit = useCallback(
+    (place: ResolvedPlace) => {
+      const engine = getEngine();
+      if (engine?.tileManager.tiles) {
+        handleEarthNavigate(place);
+        return;
+      }
+
+      initGoogleTiles(place);
+    },
+    [getEngine, handleEarthNavigate, initGoogleTiles],
+  );
 
   const handleSaveScene = useCallback(() => {
     const engine = getEngine();
@@ -408,177 +320,776 @@ function App() {
     [aiEdit, hideRenderOverlay, scenes],
   );
 
-  const handleExportSceneImage = useCallback(
-    (scene: SavedScene) => {
-      getEngine()?.exportSceneImage(scene);
-      scenes.updateActiveSceneId(scene.id);
-    },
-    [getEngine, scenes],
-  );
+  const downloadBlob = useCallback((blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  }, []);
 
-  const { editorPhase, gizmoHoverType, flyActive, fps } = engineState;
+  const finalizeLoadedProject = useCallback(() => {
+    const pending = pendingProjectFinalizeRef.current;
+    if (!pending) return;
+    if (pending.shouldWaitForTerrain && terrainLoadPhase !== "frozen") return;
+
+    pendingProjectFinalizeRef.current = null;
+
+    const engine = getEngine();
+    if (pending.hasObjects) {
+      engine?.enterReady();
+    } else {
+      engine?.enterIdle();
+    }
+
+    if (pending.activeScene) {
+      engine?.applySceneImmediate(pending.activeScene, { skipOverlay: true });
+      aiEdit.setAiEditedImageUrl(pending.activeScene.renderImageUrl ?? null);
+    } else {
+      aiEdit.setAiEditedImageUrl(null);
+    }
+
+    hideRenderOverlay();
+    setActivePlacedObjectId(null);
+    setWizardStep(
+      pending.hasObjects || pending.activeScene || pending.hasLocation
+        ? "scene"
+        : "location",
+    );
+    setLoadProjectInProgress(false);
+  }, [aiEdit, getEngine, hideRenderOverlay, setWizardStep, terrainLoadPhase]);
+
+  useEffect(() => {
+    finalizeLoadedProject();
+  }, [finalizeLoadedProject]);
+
+  const { editorPhase, gizmoHoverType, flyActive, orbitTool, orbitPanning, fps } =
+    engineState;
 
   const cursorClass = useMemo(() => {
-    if (flyActive) return "cursor-grab";
+    if (flyActive) return "cursor-drone";
     if (editorPhase === "placing_building") {
       if (gizmoHoverType === "scale") return "cursor-nwse-resize";
       if (gizmoHoverType === "rotate") return "cursor-alias";
       return "cursor-move";
     }
+    if (orbitTool === "hand" || orbitPanning) return "cursor-hand";
+    if (wizardStep !== "location") return "cursor-orbit";
     return "";
-  }, [editorPhase, flyActive, gizmoHoverType]);
+  }, [editorPhase, flyActive, gizmoHoverType, orbitPanning, orbitTool, wizardStep]);
 
-  const sidebarProps = {
-    activeId: sidebarActiveId,
-    onActiveIdChange: setSidebarActiveId,
-    collapsed: sidebarCollapsed,
-    onCollapsedChange: setSidebarCollapsed,
-    wizardStep,
-    googleApiKey,
-    earthInfo,
-    terrainLoadPhase,
-    locationSelected,
-    onLocationSelectedChange: setLocationSelected,
-    onPlaceSelect: navigateToLocation,
-    onSetupTerrain: initGoogleTiles,
-    onNavigate: handleEarthNavigate,
-    editorPhase,
-    modelFile,
-    stats,
-    error,
-    onModelFileChange: (file: File | null) => {
-      setModelFile(file);
-      if (!file) {
-        setSupportFiles([]);
-        setError("");
-        getEngine()?.gizmoTool.remove();
-        getEngine()?.enterIdle();
-      }
-    },
-    onRemoveModel: () => {
-      setModelFile(null);
-      setSupportFiles([]);
-      setError("");
-      getEngine()?.gizmoTool.remove();
-      getEngine()?.enterIdle();
-      if (wizardStep === "scene") setWizardStep("upload");
-    },
-    modelHeightOffset,
-    onModelHeightChange: (value: number) => {
-      getEngine()?.setModelHeightOffset(value);
-      setModelHeightOffset(value);
-    },
-    onEnterPlacing: () => {
-      if (wizardStep === "scene") setWizardStep("upload");
-      getEngine()?.enterPlacingBuilding();
-    },
-    onDonePlacing: () => getEngine()?.enterReady(),
-    onContinueToScene: () => setWizardStep("scene"),
-    hdriEnabled: hdri.hdriEnabled,
-    hdriBackground: hdri.hdriBackground,
-    bloomIntensity: hdri.bloomIntensity,
-    sunRotation: hdri.sunRotation,
-    sceneBackgroundColor: hdri.sceneBackgroundColor,
-    fogEnabled: hdri.fogEnabled,
-    fogColor: hdri.fogColor,
-    fogNear: hdri.fogNear,
-    fogFar: hdri.fogFar,
-    hdriIntensity: hdri.hdriIntensity,
-    hdriBlur: hdri.hdriBlur,
-    hdriRotation: hdri.hdriRotation,
-    linkedRotation: hdri.linkedRotation,
-    toneMappingExposure: hdri.toneMappingExposure,
-    onHdriEnabledToggle: () => hdri.setHdriEnabled((value) => !value),
-    onHdriBackgroundToggle: () => hdri.setHdriBackground((value) => !value),
-    onBloomIntensityChange: hdri.setBloomIntensity,
-    onSunRotationChange: hdri.setSunRotation,
-    onSceneBackgroundColorChange: hdri.setSceneBackgroundColor,
-    onFogEnabledToggle: () => hdri.setFogEnabled((value) => !value),
-    onFogColorChange: hdri.setFogColor,
-    onFogNearChange: hdri.setFogNear,
-    onFogFarChange: hdri.setFogFar,
-    onHdriIntensityChange: hdri.setHdriIntensity,
-    onHdriBlurChange: hdri.setHdriBlur,
-    onHdriRotationChange: hdri.setHdriRotation,
-    onLinkedRotationChange: hdri.setLinkedRotation,
-    onToneMappingExposureChange: hdri.setToneMappingExposure,
-    ambientOcclusionEnabled: renderFeatures.ambientOcclusionEnabled,
-    bloomEnabled: renderFeatures.bloomEnabled,
-    toneMappingEnabled: renderFeatures.toneMappingEnabled,
-    antialiasEnabled: renderFeatures.antialiasEnabled,
-    shadowsEnabled: renderFeatures.shadowsEnabled,
-    autoShadowFramingEnabled: renderFeatures.autoShadowFramingEnabled,
-    onAmbientOcclusionToggle: () =>
-      toggleRenderFeature("ambientOcclusionEnabled"),
-    onBloomEnabledToggle: () => toggleRenderFeature("bloomEnabled"),
-    onToneMappingEnabledToggle: () =>
-      toggleRenderFeature("toneMappingEnabled"),
-    onAntialiasToggle: () => toggleRenderFeature("antialiasEnabled"),
-    onShadowsToggle: () => toggleRenderFeature("shadowsEnabled"),
-    onAutoShadowFramingToggle: () =>
-      toggleRenderFeature("autoShadowFramingEnabled"),
-    flyActive,
-    flyFov,
-    onFlyFovChange: setFlyFov,
-    onActivateFlyMode: () => getEngine()?.cameraManager.activateFlyMode(flyFov),
-    onExitFlyMode: () => {
+  const handleDonePlacing = useCallback(() => {
+    getEngine()?.enterReady();
+    setActivePlacedObjectId(null);
+    setWizardStep("scene");
+  }, [getEngine, setWizardStep]);
+
+  const openObjectPicker = useCallback(() => {
+    if (!objectInputRef.current) return;
+    objectInputRef.current.value = "";
+    objectInputRef.current.click();
+  }, []);
+
+  const openProjectPicker = useCallback(() => {
+    if (!projectInputRef.current) return;
+    projectInputRef.current.value = "";
+    projectInputRef.current.click();
+  }, []);
+
+  const handlePlaceObject = useCallback(
+    (assetId: string) => {
       const engine = getEngine();
       if (!engine) return;
-      engine.cameraManager.exitFlyMode();
-      const eyePos = engine.cameraManager.perspCamera.position.clone();
-      engine.cameraManager.switchToPerspective(
-        new THREE.Vector3(eyePos.x, 0, eyePos.z),
+
+      setError("");
+      setObjectsPanelOpen(true);
+      setLocationPickerOpen(false);
+      aiEdit.setAiEditPanelOpen(false);
+
+      if (engine.editorPhase === "placing_building") {
+        engine.enterReady();
+        setActivePlacedObjectId(null);
+      }
+      if (engine.cameraManager.isFlyActive) {
+        engine.cameraManager.exitFlyMode();
+      }
+
+      const instanceId = engine.createObjectInstance(assetId);
+      if (!instanceId) {
+        setError("This object is not available yet.");
+        return;
+      }
+
+      engine.enterPlacingBuilding();
+      setActivePlacedObjectId(instanceId);
+      setPlacedObjects((current) => [...current, { id: instanceId, assetId }]);
+      setObjectAssets((current) =>
+        current.map((asset) =>
+          asset.id === assetId
+            ? { ...asset, instanceCount: asset.instanceCount + 1 }
+            : asset,
+        ),
       );
-    },
-    savedScenes: scenes.savedScenes,
-    activeSceneId: scenes.activeSceneId,
-    editingSceneId: scenes.editingSceneId,
-    editingSceneName: scenes.editingSceneName,
-    onEditingSceneNameChange: scenes.setEditingSceneName,
-    aiGeneratingSceneIds: aiEdit.aiGeneratingSceneIds,
-    onSaveScene: handleSaveScene,
-    onRestoreScene: handleRestoreScene,
-    onDeleteScene: handleDeleteScene,
-    onExportSceneImage: handleExportSceneImage,
-    onStartRename: scenes.startRename,
-    onCommitRename: scenes.commitRename,
-    onCancelRename: scenes.cancelRename,
-    aiEditPrompt: aiEdit.aiEditPrompt,
-    onAiEditPromptChange: aiEdit.setAiEditPrompt,
-    aiEditedImageUrl: aiEdit.aiEditedImageUrl,
-    aiEditError: aiEdit.aiEditError,
-    onGenerateAiEdit: aiEdit.generateAiEdit,
-    onDiscardRender: () => {
-      aiEdit.setAiEditedImageUrl(null);
-      aiEdit.setAiEditError(null);
-      hideRenderOverlay();
-      if (scenes.activeSceneId) {
-        scenes.clearSceneRenderUrl(scenes.activeSceneId);
+      if (wizardStep === "location") {
+        setWizardStep("upload");
       }
     },
+    [aiEdit, getEngine, setError, setWizardStep, wizardStep],
+  );
+
+  const handleEditPlacedObject = useCallback(
+    (instanceId: string) => {
+      const engine = getEngine();
+      if (!engine) return;
+
+      setError("");
+      setObjectsPanelOpen(true);
+      setLocationPickerOpen(false);
+      aiEdit.setAiEditPanelOpen(false);
+
+      const editing = engine.beginEditingObjectInstance(instanceId);
+      if (!editing) {
+        setError("This placed object is not available anymore.");
+        setPlacedObjects((current) =>
+          current.filter((placedObject) => placedObject.id !== instanceId),
+        );
+        return;
+      }
+
+      setActivePlacedObjectId(instanceId);
+      if (wizardStep === "location") {
+        setWizardStep("upload");
+      }
+    },
+    [aiEdit, getEngine, setError, setWizardStep, wizardStep],
+  );
+
+  const handleFocusPlacedObject = useCallback(
+    (instanceId: string) => {
+      const engine = getEngine();
+      if (!engine) return;
+
+      setError("");
+      setObjectsPanelOpen(true);
+      setLocationPickerOpen(false);
+      aiEdit.setAiEditPanelOpen(false);
+
+      const focused = engine.focusObjectInstance(instanceId);
+      if (!focused) {
+        setError("This placed object is not available anymore.");
+        setPlacedObjects((current) =>
+          current.filter((placedObject) => placedObject.id !== instanceId),
+        );
+        return;
+      }
+
+      if (wizardStep === "location") {
+        setWizardStep("upload");
+      }
+    },
+    [aiEdit, getEngine, setError, setWizardStep, wizardStep],
+  );
+
+  const handleRemovePlacedObject = useCallback(
+    (instanceId: string, assetId: string) => {
+      const engine = getEngine();
+      if (!engine) return;
+
+      setError("");
+      const result = engine.removeObjectInstance(instanceId);
+      if (!result.removed) {
+        setError("This placed object is not available anymore.");
+        return;
+      }
+
+      setPlacedObjects((current) =>
+        current.filter((placedObject) => placedObject.id !== instanceId),
+      );
+      setObjectAssets((current) =>
+        current.map((asset) =>
+          asset.id === assetId
+            ? { ...asset, instanceCount: Math.max(0, asset.instanceCount - 1) }
+            : asset,
+        ),
+      );
+
+      if (result.wasActive) {
+        setActivePlacedObjectId(null);
+      }
+    },
+    [getEngine, setError],
+  );
+
+  const handleObjectFilesSelected = useCallback(
+    async (files: FileList | null) => {
+      if (!files || files.length === 0) return;
+
+      const engine = ensureEngine();
+      if (!engine) return;
+
+      const selectedFiles = Array.from(files);
+      const modelFiles = selectedFiles.filter((file) =>
+        /\.(glb|gltf)$/i.test(file.name),
+      );
+      const supportFiles = selectedFiles.filter(
+        (file) => !/\.(glb|gltf)$/i.test(file.name),
+      );
+
+      if (modelFiles.length === 0) {
+        setError("Select at least one .glb or .gltf file.");
+        return;
+      }
+
+      if (modelFiles.length > 1 && supportFiles.length > 0) {
+        setError(
+          "Upload one .gltf with its support files at a time, or upload multiple self-contained .glb files.",
+        );
+        return;
+      }
+
+      setError("");
+      setObjectsPanelOpen(true);
+      setLocationPickerOpen(false);
+
+      const uploadedAssets: ObjectAsset[] = [];
+
+      for (const [index, modelFile] of modelFiles.entries()) {
+        const assetId = `asset-${Date.now()}-${index}`;
+        try {
+          const { stats, thumbnailImageUrl } = await engine.registerObjectAsset(
+            assetId,
+            modelFile,
+            modelFiles.length === 1 ? supportFiles : [],
+          );
+          uploadedAssets.push({
+            id: assetId,
+            name: modelFile.name,
+            stats,
+            instanceCount: 0,
+            thumbnailImageUrl: thumbnailImageUrl ?? undefined,
+            modelFile,
+            supportFiles: modelFiles.length === 1 ? supportFiles : [],
+          });
+        } catch (loadError) {
+          const typedError = loadError as Error;
+          setError(typedError.message || `Unable to load ${modelFile.name}.`);
+        }
+      }
+
+      if (uploadedAssets.length === 0) return;
+
+      setObjectAssets((current) => [...current, ...uploadedAssets]);
+      if (wizardStep === "location") {
+        setWizardStep("upload");
+      }
+
+      handlePlaceObject(uploadedAssets[0].id);
+    },
+    [ensureEngine, handlePlaceObject, setError, setWizardStep, wizardStep],
+  );
+
+  const handleChooseAddressMode = useCallback(() => {
+    setWizardStep("upload");
+    setLocationPickerOpen(true);
+    setObjectsPanelOpen(false);
+  }, [setWizardStep]);
+
+  const handleSkipWorldPositioning = useCallback(() => {
+    setWizardStep("upload");
+    setLocationPickerOpen(false);
+    setObjectsPanelOpen(false);
+    openObjectPicker();
+  }, [openObjectPicker, setWizardStep]);
+
+  const handleActivateFlyMode = useCallback(() => {
+    if (wizardStep === "location") return;
+    getEngine()?.cameraManager.activateFlyMode(flyFov);
+  }, [flyFov, getEngine, wizardStep]);
+
+  const activateNavigationTool = useCallback(
+    (tool: "orbit" | "hand") => {
+      if (wizardStep === "location") return;
+
+      const engine = getEngine();
+      if (!engine) return;
+
+      engine.cameraManager.setOrbitTool(tool);
+
+      if (engine.cameraManager.isFlyActive) {
+        engine.cameraManager.exitFlyMode();
+        const eyePos = engine.cameraManager.perspCamera.position.clone();
+        engine.cameraManager.switchToPerspective(
+          new THREE.Vector3(eyePos.x, 0, eyePos.z),
+        );
+        return;
+      }
+
+      if (engine.cameraManager.activeCamera === engine.cameraManager.orthoCamera) {
+        engine.cameraManager.switchToPerspective();
+      }
+    },
+    [getEngine, wizardStep],
+  );
+
+  const handleActivateOrbitMode = useCallback(() => {
+    activateNavigationTool("orbit");
+  }, [activateNavigationTool]);
+
+  const handleActivateHandMode = useCallback(() => {
+    activateNavigationTool("hand");
+  }, [activateNavigationTool]);
+
+  const handleToggleObjectsPanel = useCallback(() => {
+    if (wizardStep === "location") return;
+    setLocationPickerOpen(false);
+    aiEdit.setAiEditPanelOpen(false);
+    setObjectsPanelOpen((current) => !current);
+  }, [aiEdit, wizardStep]);
+
+  const handleToggleRenderPanel = useCallback(() => {
+    if (wizardStep === "location") return;
+
+    if (!aiEdit.aiEditPanelOpen) {
+      const engine = getEngine();
+      if (engine) {
+        if (engine.editorPhase === "placing_building") {
+          engine.enterReady();
+          setActivePlacedObjectId(null);
+          if (wizardStep === "upload") {
+            setWizardStep("scene");
+          }
+        }
+        if (engine.cameraManager.isFlyActive) {
+          engine.cameraManager.exitFlyMode();
+        }
+      }
+      setLocationPickerOpen(false);
+      setObjectsPanelOpen(false);
+    }
+
+    aiEdit.setAiEditPanelOpen(!aiEdit.aiEditPanelOpen);
+  }, [aiEdit, getEngine, setWizardStep, wizardStep]);
+
+  const handleSaveProject = useCallback(async () => {
+    if (saveProjectInProgress || loadProjectInProgress) return;
+
+    const engine = getEngine();
+    if (!engine) {
+      setError("The scene is not ready to save yet.");
+      return;
+    }
+
+    setError("");
+    setSaveProjectInProgress(true);
+
+    try {
+      const exportableAssets = objectAssets.map((asset) => {
+        if (!asset.modelFile) {
+          throw new Error(`Missing source file for ${asset.name}.`);
+        }
+
+        return {
+          id: asset.id,
+          name: asset.name,
+          modelFile: asset.modelFile,
+          supportFiles: asset.supportFiles ?? [],
+        };
+      });
+
+      const serializedPlacedObjects = placedObjects.map((placedObject) => {
+        const placement = engine.getModelPlacement(placedObject.id);
+        if (!placement) {
+          throw new Error("Could not read one of the placed object transforms.");
+        }
+
+        return {
+          id: placedObject.id,
+          assetId: placedObject.assetId,
+          placement,
+        };
+      });
+
+      const blob = await saveProject({
+        location: earthPendingLocation
+          ? {
+              lat: earthPendingLocation.lat,
+              lng: earthPendingLocation.lng,
+              earthDetail,
+            }
+          : null,
+        hdri: {
+          hdriEnabled: hdri.hdriEnabled,
+          hdriBackground: hdri.hdriBackground,
+          bloomIntensity: hdri.bloomIntensity,
+          sunRotation: hdri.sunRotation,
+          sceneBackgroundColor: hdri.sceneBackgroundColor,
+          fogEnabled: hdri.fogEnabled,
+          fogColor: hdri.fogColor,
+          fogNear: hdri.fogNear,
+          fogFar: hdri.fogFar,
+          hdriIntensity: hdri.hdriIntensity,
+          hdriBlur: hdri.hdriBlur,
+          hdriRotation: hdri.hdriRotation,
+          linkedRotation: hdri.linkedRotation,
+          toneMappingExposure: hdri.toneMappingExposure,
+        },
+        renderFeatures,
+        flyFov,
+        savedScenes: scenes.savedScenes,
+        activeSceneId: scenes.activeSceneId,
+        objectAssets: exportableAssets,
+        placedObjects: serializedPlacedObjects,
+      });
+
+      const baseName = exportableAssets[0]?.modelFile.name ?? "project";
+      downloadBlob(blob, `${baseName.replace(/\.[^.]+$/, "") || "project"}.douala`);
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : "Could not save this project.",
+      );
+    } finally {
+      setSaveProjectInProgress(false);
+    }
+  }, [
+    downloadBlob,
+    earthDetail,
+    earthPendingLocation,
+    flyFov,
+    getEngine,
+    hdri.bloomIntensity,
+    hdri.fogColor,
+    hdri.fogEnabled,
+    hdri.fogFar,
+    hdri.fogNear,
+    hdri.hdriBackground,
+    hdri.hdriBlur,
+    hdri.hdriEnabled,
+    hdri.hdriIntensity,
+    hdri.hdriRotation,
+    hdri.linkedRotation,
+    hdri.sceneBackgroundColor,
+    hdri.sunRotation,
+    hdri.toneMappingExposure,
+    loadProjectInProgress,
+    objectAssets,
+    placedObjects,
+    renderFeatures,
+    saveProjectInProgress,
+    scenes.activeSceneId,
+    scenes.savedScenes,
+    setError,
+  ]);
+
+  const handleProjectFilesSelected = useCallback(
+    async (files: FileList | null) => {
+      const selectedFile = files?.[0];
+      if (!selectedFile) return;
+
+      const engine = ensureEngine();
+      if (!engine) return;
+
+      setError("");
+      setLoadProjectInProgress(true);
+      pendingProjectFinalizeRef.current = null;
+
+      hideRenderOverlay();
+      aiEdit.setAiEditedImageUrl(null);
+      aiEdit.setAiEditPrompt("");
+      aiEdit.setAiEditPanelOpen(false);
+      setSettingsModalOpen(false);
+      setLocationPickerOpen(false);
+      setObjectsPanelOpen(false);
+      setActivePlacedObjectId(null);
+      scenes.setSavedScenes([]);
+      scenes.updateActiveSceneId(null);
+      setObjectAssets([]);
+      setPlacedObjects([]);
+      engine.clearObjects();
+
+      try {
+        const { project, objectAssets: loadedAssets, savedScenes } =
+          await loadProject(selectedFile);
+
+        setWizardStep(
+          project.location || loadedAssets.length > 0 || savedScenes.length > 0
+            ? "upload"
+            : "location",
+        );
+
+        if (project.location) {
+          setEarthPendingLocation({
+            lat: project.location.lat,
+            lng: project.location.lng,
+          });
+          setEarthInfo((current) => ({
+            ...current,
+            lat: project.location!.lat.toFixed(5),
+            lon: project.location!.lng.toFixed(5),
+          }));
+
+          if (googleApiKey) {
+            engine.setEarthDetail(project.location.earthDetail);
+            initGoogleTiles(
+              {
+                lat: project.location.lat,
+                lng: project.location.lng,
+                address: "",
+              },
+              project.location.earthDetail,
+            );
+          } else {
+            engine.clearTerrain();
+            setEarthInfo({
+              lat: project.location.lat.toFixed(5),
+              lon: project.location.lng.toFixed(5),
+              altitude: `${DEFAULT_HEIGHT} m`,
+              tiles: "Waiting for stream",
+              copyright: "",
+            });
+            setError("Set VITE_GOOGLE_MAPS_API_KEY in .env to enable Google Earth.");
+          }
+        } else {
+          setEarthPendingLocation(null);
+          engine.clearTerrain();
+          setEarthInfo({
+            lat: DEFAULT_LAT.toFixed(5),
+            lon: DEFAULT_LON.toFixed(5),
+            altitude: `${DEFAULT_HEIGHT} m`,
+            tiles: "Waiting for stream",
+            copyright: "",
+          });
+        }
+
+        hdri.setHdriEnabled(project.hdri.hdriEnabled);
+        hdri.setHdriBackground(project.hdri.hdriBackground);
+        hdri.setBloomIntensity(project.hdri.bloomIntensity);
+        hdri.setSceneBackgroundColor(project.hdri.sceneBackgroundColor);
+        hdri.setFogEnabled(project.hdri.fogEnabled);
+        hdri.setFogColor(project.hdri.fogColor);
+        hdri.setFogNear(project.hdri.fogNear);
+        hdri.setFogFar(project.hdri.fogFar);
+        hdri.setHdriIntensity(project.hdri.hdriIntensity);
+        hdri.setHdriBlur(project.hdri.hdriBlur);
+        hdri.setLinkedRotation(project.hdri.linkedRotation);
+        hdri.setSunRotationBase(
+          project.hdri.sunRotation - project.hdri.linkedRotation,
+        );
+        hdri.setHdriRotationBase(
+          project.hdri.hdriRotation - project.hdri.linkedRotation,
+        );
+        hdri.setToneMappingExposure(project.hdri.toneMappingExposure);
+
+        setRenderFeatures(project.renderFeatures);
+        setFlyFov(project.flyFov);
+        scenes.setSavedScenes(savedScenes);
+
+        const activeScene = project.activeSceneId
+          ? savedScenes.find((scene) => scene.id === project.activeSceneId) ?? null
+          : null;
+        scenes.updateActiveSceneId(activeScene?.id ?? null);
+        sceneCounter.current = savedScenes.length;
+
+        const restoredAssets: ObjectAsset[] = [];
+        for (const asset of loadedAssets) {
+          const { stats, thumbnailImageUrl } = await engine.registerObjectAsset(
+            asset.id,
+            asset.modelFile,
+            asset.supportFiles,
+          );
+          restoredAssets.push({
+            id: asset.id,
+            name: asset.name,
+            stats,
+            instanceCount: 0,
+            thumbnailImageUrl: thumbnailImageUrl ?? undefined,
+            modelFile: asset.modelFile,
+            supportFiles: asset.supportFiles,
+          });
+        }
+
+        const restoredPlacedObjects: PlacedObject[] = [];
+        const instanceCounts = new Map<string, number>();
+
+        for (const placedObject of project.placedObjects) {
+          const instanceId = engine.createObjectInstance(placedObject.assetId);
+          if (!instanceId) {
+            throw new Error("Could not recreate one of the placed objects.");
+          }
+
+          engine.applyModelPlacement(placedObject.placement, instanceId);
+          restoredPlacedObjects.push({
+            id: instanceId,
+            assetId: placedObject.assetId,
+          });
+          instanceCounts.set(
+            placedObject.assetId,
+            (instanceCounts.get(placedObject.assetId) ?? 0) + 1,
+          );
+        }
+
+        setObjectAssets(
+          restoredAssets.map((asset) => ({
+            ...asset,
+            instanceCount: instanceCounts.get(asset.id) ?? 0,
+          })),
+        );
+        setPlacedObjects(restoredPlacedObjects);
+
+        pendingProjectFinalizeRef.current = {
+          activeScene,
+          hasObjects: restoredPlacedObjects.length > 0,
+          shouldWaitForTerrain: !!(project.location && googleApiKey),
+          hasLocation: !!project.location,
+        };
+        if (!(project.location && googleApiKey)) {
+          finalizeLoadedProject();
+        }
+      } catch (err: unknown) {
+        pendingProjectFinalizeRef.current = null;
+        engine.clearObjects();
+        setObjectAssets([]);
+        setPlacedObjects([]);
+        scenes.setSavedScenes([]);
+        scenes.updateActiveSceneId(null);
+        setLoadProjectInProgress(false);
+        setError(
+          err instanceof Error ? err.message : "Could not load this project.",
+        );
+      }
+    },
+    [
+      aiEdit,
+      ensureEngine,
+      finalizeLoadedProject,
+      googleApiKey,
+      hdri,
+      hideRenderOverlay,
+      initGoogleTiles,
+      scenes,
+      setEarthInfo,
+      setEarthPendingLocation,
+      setError,
+      setFlyFov,
+      setRenderFeatures,
+      setSettingsModalOpen,
+      setWizardStep,
+    ],
+  );
+
+  const handleDownloadCurrentView = useCallback(async () => {
+    if (downloadInProgress) return;
+
+    const downloadFromUrl = (url: string, filename: string) => {
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.click();
+    };
+
+    setError("");
+    setDownloadInProgress(true);
+
+    try {
+      if (showRenderOverlay && aiEdit.aiEditedImageUrl) {
+        try {
+          const response = await fetch(aiEdit.aiEditedImageUrl);
+          if (!response.ok) {
+            throw new Error("Could not download the rendered image.");
+          }
+          downloadBlob(await response.blob(), "render.png");
+        } catch {
+          downloadFromUrl(aiEdit.aiEditedImageUrl, "render.png");
+        }
+        return;
+      }
+
+      const blob = await getEngine()?.captureBlob();
+      if (!blob) {
+        setError("Could not capture scene image.");
+        return;
+      }
+      downloadBlob(blob, "view.png");
+    } catch (err: unknown) {
+      setError(
+        err instanceof Error ? err.message : "Could not download the image.",
+      );
+    } finally {
+      setDownloadInProgress(false);
+    }
+  }, [
+    aiEdit.aiEditedImageUrl,
+    downloadBlob,
+    downloadInProgress,
+    getEngine,
+    setError,
     showRenderOverlay,
-  };
+  ]);
+
+  const uiUnlocked = wizardStep !== "location";
+  const downloadTitle =
+    showRenderOverlay && aiEdit.aiEditedImageUrl
+      ? "Download rendered image"
+      : "Download current view";
 
   return (
-    <div className="relative h-full w-full overflow-hidden bg-[#1a1a1a] text-[#e0e0e0]">
+    <div className="relative h-full w-full overflow-hidden bg-background text-foreground">
+      {!engineReady && (
+        <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top,_rgba(255,255,255,0.55)_0%,_rgba(255,255,255,0)_34%),linear-gradient(180deg,_#9ed8ff_0%,_#73bdf2_42%,_#cfe9ff_100%)]" />
+      )}
+
       <div
         ref={mountRef}
         className={`viewer-canvas absolute inset-0 h-full w-full ${cursorClass}`}
       />
 
-      <div className="pointer-events-none absolute right-4 top-4 z-20">
-        <div className="viewer-glass rounded-[10px] px-3 py-2">
-          <div
-            className="text-[9px] font-semibold uppercase tracking-[0.18em]"
-            style={{ color: "#8f8f8f" }}
-          >
-            FPS
-          </div>
-          <div className="text-right text-[20px] font-semibold tabular-nums text-[#f4f4f4]">
-            {fps}
-          </div>
-        </div>
-      </div>
+      <input
+        ref={objectInputRef}
+        type="file"
+        multiple
+        accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.avif,.bmp,.tif,.tiff,.ktx2"
+        onChange={(event) => handleObjectFilesSelected(event.target.files)}
+        className="hidden"
+      />
+      <input
+        ref={projectInputRef}
+        type="file"
+        accept=".douala,application/zip"
+        onChange={(event) => handleProjectFilesSelected(event.target.files)}
+        className="hidden"
+      />
+
+      <ViewerTopbar
+        googleApiKey={googleApiKey}
+        wizardStep={wizardStep}
+        flyActive={flyActive}
+        handToolActive={orbitTool === "hand"}
+        locationPickerOpen={locationPickerOpen}
+        objectsPanelOpen={
+          objectsPanelOpen || editorPhase === "placing_building"
+        }
+        renderPanelOpen={aiEdit.aiEditPanelOpen}
+        onPlaceSelect={handlePendingPlaceSelect}
+        onPlaceSubmit={handleLocationSubmit}
+        onToggleObjectsPanel={handleToggleObjectsPanel}
+        onOpenSettings={() => setSettingsModalOpen(true)}
+        onToggleRenderPanel={handleToggleRenderPanel}
+        onToggleLocationPicker={() =>
+          setLocationPickerOpen((current) => !current)
+        }
+        onDownloadCurrentView={handleDownloadCurrentView}
+        onSaveProject={handleSaveProject}
+        onLoadProject={openProjectPicker}
+        downloadInProgress={downloadInProgress}
+        saveProjectInProgress={saveProjectInProgress}
+        loadProjectInProgress={loadProjectInProgress}
+        downloadTitle={downloadTitle}
+        onActivateOrbit={handleActivateOrbitMode}
+        onActivateHand={handleActivateHandMode}
+        onActivateFly={handleActivateFlyMode}
+      />
 
       {showRenderOverlay && aiEdit.aiEditedImageUrl && (
         <div className="absolute inset-0 z-10">
@@ -587,43 +1098,137 @@ function App() {
             alt="Rendered scene"
             className="h-full w-full object-cover"
           />
-          <button
+          <Button
             type="button"
-            className="absolute bottom-5 left-1/2 z-20 -translate-x-1/2 viewer-glass flex items-center gap-2 rounded-full px-5 py-2.5 text-xs font-semibold text-[#9a9a9a] transition hover:text-[#e0e0e0] hover:border-white/40"
+            variant="outline"
+            className="absolute bottom-5 left-1/2 z-20 -translate-x-1/2 bg-background/90 shadow-lg backdrop-blur-md"
             onClick={() => {
               const scene = scenes.savedScenes.find(
                 (entry) => entry.id === scenes.activeSceneId,
               );
-              if (scene) getEngine()?.applySceneImmediate(scene, { skipOverlay: true });
+              if (scene)
+                getEngine()?.applySceneImmediate(scene, { skipOverlay: true });
               hideRenderOverlay();
             }}
           >
-            <Eye className="h-3.5 w-3.5" />
+            <IconRotate3d className="h-3.5 w-3.5" stroke={1.9} />
             Show 3D view
-          </button>
-          <a
-            href={aiEdit.aiEditedImageUrl}
-            download="render.png"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="absolute bottom-5 right-5 z-20 viewer-glass flex items-center gap-2 rounded-full px-4 py-2.5 text-xs font-semibold text-[#9a9a9a] transition hover:text-[#e0e0e0] hover:border-white/40"
-          >
-            <DownloadMinimalistic className="h-3.5 w-3.5" />
-            Download
-          </a>
+          </Button>
         </div>
       )}
 
-      <div className="absolute inset-y-0 left-0 z-20 pointer-events-auto flex">
-        <AppSidebar {...sidebarProps} />
-      </div>
+      {terrainLoadPhase === "loading" && (
+        <div className="pointer-events-none absolute right-4 bottom-4 z-[60] rounded-none border border-border/70 bg-background/92 px-3 py-2 text-right shadow-lg backdrop-blur-md">
+          <div className="text-[11px] font-medium tracking-[0.16em] text-muted-foreground uppercase">
+            Loading
+          </div>
+          <div className="text-sm font-medium text-primary">
+            Terrain
+          </div>
+        </div>
+      )}
+
+      <ViewerSettingsModal
+        open={settingsModalOpen}
+        wizardStep={wizardStep}
+        fps={fps}
+        flyFov={flyFov}
+        hdriEnabled={hdri.hdriEnabled}
+        hdriBackground={hdri.hdriBackground}
+        bloomIntensity={hdri.bloomIntensity}
+        sunRotation={hdri.sunRotation}
+        sceneBackgroundColor={hdri.sceneBackgroundColor}
+        fogEnabled={hdri.fogEnabled}
+        fogColor={hdri.fogColor}
+        fogNear={hdri.fogNear}
+        fogFar={hdri.fogFar}
+        hdriIntensity={hdri.hdriIntensity}
+        hdriBlur={hdri.hdriBlur}
+        hdriRotation={hdri.hdriRotation}
+        linkedRotation={hdri.linkedRotation}
+        toneMappingExposure={hdri.toneMappingExposure}
+        ambientOcclusionEnabled={renderFeatures.ambientOcclusionEnabled}
+        bloomEnabled={renderFeatures.bloomEnabled}
+        toneMappingEnabled={renderFeatures.toneMappingEnabled}
+        antialiasEnabled={renderFeatures.antialiasEnabled}
+        shadowsEnabled={renderFeatures.shadowsEnabled}
+        autoShadowFramingEnabled={renderFeatures.autoShadowFramingEnabled}
+        onClose={() => setSettingsModalOpen(false)}
+        onFlyFovChange={setFlyFov}
+        onHdriEnabledToggle={() => hdri.setHdriEnabled((value) => !value)}
+        onHdriBackgroundToggle={() => hdri.setHdriBackground((value) => !value)}
+        onBloomIntensityChange={hdri.setBloomIntensity}
+        onSunRotationChange={hdri.setSunRotation}
+        onSceneBackgroundColorChange={hdri.setSceneBackgroundColor}
+        onFogEnabledToggle={() => hdri.setFogEnabled((value) => !value)}
+        onFogColorChange={hdri.setFogColor}
+        onFogNearChange={hdri.setFogNear}
+        onFogFarChange={hdri.setFogFar}
+        onHdriIntensityChange={hdri.setHdriIntensity}
+        onHdriBlurChange={hdri.setHdriBlur}
+        onHdriRotationChange={hdri.setHdriRotation}
+        onLinkedRotationChange={hdri.setLinkedRotation}
+        onToneMappingExposureChange={hdri.setToneMappingExposure}
+        onAmbientOcclusionToggle={() =>
+          toggleRenderFeature("ambientOcclusionEnabled")
+        }
+        onBloomEnabledToggle={() => toggleRenderFeature("bloomEnabled")}
+        onToneMappingEnabledToggle={() =>
+          toggleRenderFeature("toneMappingEnabled")
+        }
+        onAntialiasToggle={() => toggleRenderFeature("antialiasEnabled")}
+        onShadowsToggle={() => toggleRenderFeature("shadowsEnabled")}
+        onAutoShadowFramingToggle={() =>
+          toggleRenderFeature("autoShadowFramingEnabled")
+        }
+      />
+
+      <ViewerObjectsPanel
+        open={objectsPanelOpen || editorPhase === "placing_building"}
+        editorPhase={editorPhase}
+        objectAssets={objectAssets}
+        placedObjects={placedObjects}
+        activePlacedObjectId={activePlacedObjectId}
+        error={error}
+        onClose={() => setObjectsPanelOpen(false)}
+        onUpload={openObjectPicker}
+        onPlaceObject={handlePlaceObject}
+        onEditPlacedObject={handleEditPlacedObject}
+        onFocusPlacedObject={handleFocusPlacedObject}
+        onRemovePlacedObject={handleRemovePlacedObject}
+        onDonePlacing={handleDonePlacing}
+      />
+
+      {uiUnlocked ? (
+        <>
+          {aiEdit.aiEditPanelOpen ? (
+            <ViewerAiRenderPanel
+              error={aiEdit.aiEditError}
+              activeSceneId={scenes.activeSceneId}
+              aiEditPrompt={aiEdit.aiEditPrompt}
+              aiGeneratingSceneIds={aiEdit.aiGeneratingSceneIds}
+              onClose={() => aiEdit.setAiEditPanelOpen(false)}
+              onAiEditPromptChange={aiEdit.setAiEditPrompt}
+              onGenerateAiEdit={aiEdit.generateAiEdit}
+            />
+          ) : null}
+          <ViewerScenesPanel
+            savedScenes={scenes.savedScenes}
+            activeSceneId={scenes.activeSceneId}
+            aiGeneratingSceneIds={aiEdit.aiGeneratingSceneIds}
+            onSaveScene={handleSaveScene}
+            onRestoreScene={handleRestoreScene}
+            onDeleteScene={handleDeleteScene}
+          />
+        </>
+      ) : null}
 
       {wizardStep === "location" && (
         <LocationStep
           terrainLoadPhase={terrainLoadPhase}
-          engineReady={engineReady}
-          locationSelected={locationSelected}
-          onSetupTerrain={initGoogleTiles}
+          showChooser
+          onChooseAddress={handleChooseAddressMode}
+          onSkipPositioning={handleSkipWorldPositioning}
         />
       )}
 
@@ -632,18 +1237,23 @@ function App() {
       {wizardStep === "scene" && (
         <SceneStep
           aiEditedImageUrl={aiEdit.aiEditedImageUrl}
-          onShowRenderOverlay={() => requestRenderOverlay(aiEdit.aiEditedImageUrl)}
+          onShowRenderOverlay={() =>
+            requestRenderOverlay(aiEdit.aiEditedImageUrl)
+          }
           showRenderOverlay={showRenderOverlay}
         />
       )}
 
-      {error && wizardStep !== "location" && (
-        <div className="pointer-events-none absolute bottom-4 left-1/2 z-30 -translate-x-1/2 sm:bottom-5">
-          <div className="pointer-events-auto rounded-[3px] border border-[rgba(248,113,113,0.28)] bg-[rgba(45,20,20,0.95)] px-4 py-2 text-xs text-coral-400 shadow-lg backdrop-blur-md">
-            {error}
+      {error &&
+        wizardStep !== "location" &&
+        !objectsPanelOpen &&
+        editorPhase !== "placing_building" && (
+          <div className="pointer-events-none absolute bottom-4 left-1/2 z-30 -translate-x-1/2 sm:bottom-5">
+            <div className="pointer-events-auto rounded-none border border-destructive/20 bg-background/95 px-4 py-2 text-sm text-destructive shadow-lg backdrop-blur-md">
+              {error}
+            </div>
           </div>
-        </div>
-      )}
+        )}
     </div>
   );
 }

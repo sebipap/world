@@ -10,7 +10,7 @@ type EarthTransformTarget = {
   updateMatrices?: () => void;
 };
 
-export function llhToCartesian(
+function llhToCartesian(
   longitude: number,
   latitude: number,
   height: number,
@@ -54,18 +54,6 @@ export function applyEarthTransform(
   tiles.matrix.multiplyMatrices(rotation, translation);
   tiles.matrix.decompose(tiles.position, tiles.quaternion, tiles.scale);
   tiles.updateMatrices?.();
-}
-
-export function formatBytes(bytes?: number) {
-  if (!bytes) return "0 B";
-
-  const units = ["B", "KB", "MB", "GB"];
-  const value = Math.min(
-    Math.floor(Math.log(bytes) / Math.log(1024)),
-    units.length - 1,
-  );
-  const size = bytes / 1024 ** value;
-  return `${size.toFixed(size >= 10 || value === 0 ? 0 : 1)} ${units[value]}`;
 }
 
 export function getFileMaps(modelFile: File | null, supportFiles: File[]) {

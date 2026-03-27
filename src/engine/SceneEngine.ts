@@ -11,6 +11,8 @@ import {
 } from "postprocessing";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { EXRLoader } from "three/examples/jsm/loaders/EXRLoader.js";
+import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { clone as cloneSkeleton } from "three/examples/jsm/utils/SkeletonUtils.js";
 
 import {
   DEFAULT_BLOOM_INTENSITY,
@@ -29,15 +31,18 @@ import {
   ORTHO_CAMERA_HEIGHT,
   RAYCASTER_FAR,
 } from "@/constants";
+import { getFileMaps } from "@/lib/geo";
 import { disposeObjectContent } from "@/lib/scene";
 import type {
   EditorPhase,
   GizmoAction,
+  ModelPlacement,
+  ModelStats,
   RenderFeatureSettings,
   SavedScene,
 } from "@/types";
 
-import { CameraManager } from "./CameraManager";
+import { CameraManager, type OrbitTool } from "./CameraManager";
 import { GizmoTool } from "./GizmoTool";
 import { TileManager, getTerrainHeightAt } from "./TileManager";
 import { PlacementControls } from "./PlacementControls";
@@ -71,7 +76,23 @@ type FogSettings = {
   far: number;
 };
 
-export type SceneEngineOptions = {
+type ObjectAssetDefinition = {
+  template: THREE.Object3D;
+  stats: ModelStats;
+};
+
+type RegisteredObjectAsset = {
+  stats: ModelStats;
+  thumbnailImageUrl: string | null;
+};
+
+type ObjectInstance = {
+  assetId: string;
+  wrapper: THREE.Group;
+  model: THREE.Object3D;
+};
+
+type SceneEngineOptions = {
   mountNode: HTMLElement;
   googleApiKey: string;
   earthDetail: number;
@@ -93,6 +114,8 @@ export type SceneEngineState = {
   editorPhase: EditorPhase;
   gizmoHoverType: GizmoAction;
   flyActive: boolean;
+  orbitTool: OrbitTool;
+  orbitPanning: boolean;
   fps: number;
 };
 
@@ -157,10 +180,14 @@ export class SceneEngine {
   readonly gizmoTool: GizmoTool;
   readonly tileManager: TileManager;
   readonly placementControls: PlacementControls;
+  readonly objectsRoot: THREE.Group;
 
   // ── Model ──────────────────────────────────────────────────────────────
   modelWrapper: THREE.Group | null = null;
   rawModel: THREE.Object3D | null = null;
+  private objectAssets = new Map<string, ObjectAssetDefinition>();
+  private objectInstances = new Map<string, ObjectInstance>();
+  private activeObjectInstanceId: string | null = null;
   modelHeightOffset = 0;
   /** Terrain surface Y at the model's XZ position — used as reference for absolute height offset */
   private _terrainBaseY = 0;
@@ -187,13 +214,18 @@ export class SceneEngine {
 
     // ── Scene ──────────────────────────────────────────────────────────
     const scene = new THREE.Scene();
-    scene.background = this.sceneBackgroundColor;
+    scene.background = null;
     scene.fog = new THREE.Fog(
       this.fogSettings.color,
       this.fogSettings.near,
       this.fogSettings.far,
     );
     this.scene = scene;
+
+    const objectsRoot = new THREE.Group();
+    objectsRoot.name = "objects-root";
+    scene.add(objectsRoot);
+    this.objectsRoot = objectsRoot;
 
     // ── Cameras ────────────────────────────────────────────────────────
     const camera = new THREE.PerspectiveCamera(
@@ -252,7 +284,9 @@ export class SceneEngine {
       opts.onTransitionEnd(targetScene, targetOpts);
     });
 
-    this.cameraManager.addEventListener("flyModeChanged", () => this._emitState());
+    this.cameraManager.addEventListener("navigationStateChanged", () =>
+      this._emitState(),
+    );
 
     // ── Lights ──────────────────────────────────────────────────────────
     const hemiLight = new THREE.HemisphereLight("#bfd8ff", "#352d24", 0.28);
@@ -465,6 +499,12 @@ export class SceneEngine {
       scene.background = opts.background ? envMap : this.sceneBackgroundColor;
       scene.backgroundIntensity = opts.intensity;
       scene.backgroundBlurriness = opts.blur;
+    } else if (opts.enabled) {
+      scene.environment = null;
+      scene.background = null;
+      scene.backgroundIntensity = 1.0;
+      scene.backgroundBlurriness = 0.0;
+      scene.environmentIntensity = 0.0;
     } else {
       scene.environment = null;
       scene.background = this.sceneBackgroundColor;
@@ -490,18 +530,15 @@ export class SceneEngine {
   setSunRotation(value: number) {
     const normalized = ((value % 360) + 360) % 360;
     this.sunRotation = normalized;
-    if (this.modelWrapper) {
-      this._refreshSunTracking(this.modelWrapper);
+    if (this.objectsRoot.children.length > 0) {
+      this._refreshSunTracking(this.objectsRoot);
       return;
     }
 
     this._updateSunLight(new THREE.Vector3());
   }
 
-  refreshModelMaterials() {
-    const model = this.rawModel;
-    if (!model) return;
-
+  private _applyModelMaterials(model: THREE.Object3D) {
     model.traverse((child) => {
       const mesh = child as THREE.Mesh & {
         material?: THREE.Material | THREE.Material[];
@@ -519,6 +556,313 @@ export class SceneEngine {
         material.needsUpdate = true;
       });
     });
+  }
+
+  private _gatherStats(root: THREE.Object3D): ModelStats {
+    let materials = 0;
+    let meshes = 0;
+
+    root.traverse((child) => {
+      const mesh = child as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      meshes += 1;
+      const material = mesh.material;
+      materials += Array.isArray(material) ? material.length : 1;
+    });
+
+    return { meshes, materials };
+  }
+
+  private _prepareLoadedModel(model: THREE.Object3D) {
+    model.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(model);
+    const center = box.getCenter(new THREE.Vector3());
+    model.position.set(-center.x, -box.min.y, -center.z);
+    model.updateMatrixWorld(true);
+    this._applyModelMaterials(model);
+  }
+
+  private _captureObjectThumbnail(model: THREE.Object3D) {
+    let previewRenderer: THREE.WebGLRenderer | null = null;
+
+    try {
+      const previewCanvas = document.createElement("canvas");
+      previewRenderer = new THREE.WebGLRenderer({
+        canvas: previewCanvas,
+        alpha: true,
+        antialias: true,
+        powerPreference: "high-performance",
+        preserveDrawingBuffer: true,
+      });
+      previewRenderer.setPixelRatio(1);
+      previewRenderer.setSize(160, 160, false);
+      previewRenderer.outputColorSpace = THREE.SRGBColorSpace;
+      previewRenderer.toneMapping = this.renderer.toneMapping;
+      previewRenderer.toneMappingExposure = this.renderer.toneMappingExposure;
+      previewRenderer.setClearColor(0xffffff, 0);
+
+      const previewScene = new THREE.Scene();
+      const previewModel = cloneSkeleton(model);
+      previewScene.add(previewModel);
+      previewModel.updateMatrixWorld(true);
+
+      const bounds = new THREE.Box3().setFromObject(previewModel);
+      if (bounds.isEmpty()) {
+        return null;
+      }
+
+      const center = bounds.getCenter(new THREE.Vector3());
+      const size = bounds.getSize(new THREE.Vector3());
+      const maxDimension = Math.max(size.x, size.y, size.z, 0.01);
+      const focusPoint = new THREE.Vector3(
+        center.x,
+        bounds.min.y + size.y * 0.55,
+        center.z,
+      );
+
+      const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 1000);
+      const fitDistance =
+        maxDimension /
+        (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)));
+      const distance = fitDistance * 0.9;
+
+      camera.position.set(
+        focusPoint.x + distance * 0.72,
+        focusPoint.y + size.y * 0.05 + distance * 0.3,
+        focusPoint.z + distance * 0.72,
+      );
+      camera.near = Math.max(distance / 100, 0.01);
+      camera.far = distance * 12;
+      camera.lookAt(focusPoint);
+      camera.updateProjectionMatrix();
+
+      previewScene.add(new THREE.AmbientLight(0xffffff, 1.7));
+
+      const keyLight = new THREE.DirectionalLight(0xffffff, 1.4);
+      keyLight.position.set(4, 7, 5);
+      previewScene.add(keyLight);
+
+      const fillLight = new THREE.DirectionalLight(0xffffff, 0.75);
+      fillLight.position.set(-4, 3, -5);
+      previewScene.add(fillLight);
+
+      previewRenderer.render(previewScene, camera);
+      return previewRenderer.domElement.toDataURL("image/png");
+    } catch {
+      return null;
+    } finally {
+      if (previewRenderer) {
+        previewRenderer.dispose();
+        previewRenderer.forceContextLoss();
+      }
+    }
+  }
+
+  async registerObjectAsset(
+    assetId: string,
+    modelFile: File,
+    supportFiles: File[] = [],
+  ): Promise<RegisteredObjectAsset> {
+    const loader = new GLTFLoader();
+    const urlMap = getFileMaps(modelFile, supportFiles);
+    const createdUrls: string[] = [];
+
+    loader.manager.setURLModifier((url) => {
+      const normalized = url.replace(/^\.\//, "");
+      const matched =
+        urlMap.get(url) ||
+        urlMap.get(normalized) ||
+        urlMap.get(decodeURIComponent(normalized));
+      if (!matched) return url;
+      const objectUrl = URL.createObjectURL(matched);
+      createdUrls.push(objectUrl);
+      return objectUrl;
+    });
+
+    try {
+      const data = await modelFile.arrayBuffer();
+      const isBinary = modelFile.name.toLowerCase().endsWith(".glb");
+
+      return await new Promise<RegisteredObjectAsset>((resolve, reject) => {
+        loader.parse(
+          isBinary ? data : new TextDecoder().decode(data),
+          "./",
+          (gltf) => {
+            const sourceModel = gltf.scene || gltf.scenes?.[0];
+            if (!sourceModel) {
+              reject(new Error("No scene data found in this file."));
+              return;
+            }
+
+            const template = cloneSkeleton(sourceModel);
+            this._prepareLoadedModel(template);
+            const stats = this._gatherStats(template);
+            const thumbnailImageUrl = this._captureObjectThumbnail(template);
+
+            const existing = this.objectAssets.get(assetId);
+            if (existing) {
+              disposeObjectContent(existing.template);
+            }
+
+            this.objectAssets.set(assetId, { template, stats });
+            resolve({ stats, thumbnailImageUrl });
+          },
+          (parseError) => {
+            reject(new Error(parseError.message || "Unable to parse this model."));
+          },
+        );
+      });
+    } finally {
+      loader.manager.setURLModifier(undefined);
+      createdUrls.forEach((url) => URL.revokeObjectURL(url));
+    }
+  }
+
+  createObjectInstance(assetId: string) {
+    const definition = this.objectAssets.get(assetId);
+    if (!definition) return null;
+
+    const instanceId = `object-instance-${Date.now()}-${this.objectInstances.size + 1}`;
+    const model = cloneSkeleton(definition.template);
+    this._applyModelMaterials(model);
+
+    const wrapper = new THREE.Group();
+    wrapper.name = instanceId;
+    wrapper.userData.assetId = assetId;
+    wrapper.add(model);
+
+    const controls = (this.cameraManager as unknown as { controls?: OrbitControls }).controls;
+    const target = controls?.target ?? new THREE.Vector3();
+    wrapper.position.set(target.x, 0, target.z);
+    wrapper.updateMatrixWorld(true);
+
+    this.objectsRoot.add(wrapper);
+    this.objectInstances.set(instanceId, { assetId, wrapper, model });
+    this.activeObjectInstanceId = instanceId;
+    this.modelWrapper = wrapper;
+    this.rawModel = model;
+    this.modelHeightOffset = 0;
+    this._terrainBaseY = 0;
+    this._syncShadowState();
+
+    return instanceId;
+  }
+
+  beginEditingObjectInstance(instanceId: string) {
+    const instance = this.objectInstances.get(instanceId);
+    if (!instance) return false;
+
+    if (this.cameraManager.isFlyActive) {
+      this.cameraManager.exitFlyMode();
+    }
+
+    if (this._editorPhase === "placing_building") {
+      this.gizmoTool.remove();
+      this.placementControls.deactivate();
+    }
+
+    this.activeObjectInstanceId = instanceId;
+    this.modelWrapper = instance.wrapper;
+    this.rawModel = instance.model;
+
+    const tiles = this.tileManager.tiles;
+    const terrainY = tiles
+      ? getTerrainHeightAt(instance.wrapper.position.x, instance.wrapper.position.z, tiles)
+      : null;
+    this._terrainBaseY = terrainY ?? 0;
+    this.modelHeightOffset = instance.wrapper.position.y - this._terrainBaseY;
+
+    return this.enterPlacingBuilding();
+  }
+
+  focusObjectInstance(instanceId: string) {
+    const instance = this.objectInstances.get(instanceId);
+    if (!instance) return false;
+
+    if (this.cameraManager.isFlyActive) {
+      this.cameraManager.exitFlyMode();
+    }
+
+    if (this._editorPhase === "placing_building") {
+      this.gizmoTool.remove();
+      this.placementControls.deactivate();
+      this.setEditorPhase(this.objectInstances.size > 0 ? "ready" : "idle");
+    }
+
+    const box = new THREE.Box3().setFromObject(instance.wrapper);
+    const center = box.isEmpty()
+      ? instance.wrapper.position.clone()
+      : box.getCenter(new THREE.Vector3());
+    const size = box.isEmpty()
+      ? new THREE.Vector3(10, 10, 10)
+      : box.getSize(new THREE.Vector3());
+    const radius = Math.max(size.length() * 0.5, 12);
+
+    const controls = (this.cameraManager as unknown as { controls?: OrbitControls }).controls;
+    const currentTarget = controls?.target?.clone() ?? new THREE.Vector3();
+    const currentPosition = this.cameraManager.activeCamera.position.clone();
+    const direction = currentPosition.sub(currentTarget);
+    if (direction.lengthSq() < 0.001) {
+      direction.set(1, 0.7, 1);
+    }
+    direction.y = Math.max(direction.y, radius * 0.35);
+    direction.normalize();
+
+    const nextPosition = center.clone().add(direction.multiplyScalar(radius * 2.8));
+    nextPosition.y = Math.max(nextPosition.y, center.y + radius * 1.1);
+
+    const camera = this.cameraManager.perspCamera;
+    camera.position.copy(nextPosition);
+
+    if (controls) {
+      controls.object = camera;
+      controls.target.copy(center);
+      controls.enabled = true;
+      controls.enableRotate = true;
+      controls.update();
+    }
+
+    this.cameraManager.activeCamera = camera;
+    this.cameraManager.updatePerspClipPlanes({ target: center });
+    this._syncFogState(camera);
+
+    return true;
+  }
+
+  removeObjectInstance(instanceId: string) {
+    const instance = this.objectInstances.get(instanceId);
+    if (!instance) {
+      return { removed: false, wasActive: false };
+    }
+
+    const wasActive = this.activeObjectInstanceId === instanceId;
+
+    if (wasActive) {
+      this.gizmoTool.remove();
+      this.placementControls.deactivate();
+    }
+
+    this.objectsRoot.remove(instance.wrapper);
+    this.objectInstances.delete(instanceId);
+
+    if (wasActive) {
+      this.activeObjectInstanceId = null;
+      this.modelWrapper = null;
+      this.rawModel = null;
+      this.modelHeightOffset = 0;
+      this._terrainBaseY = 0;
+      this.setEditorPhase(this.objectInstances.size > 0 ? "ready" : "idle");
+    }
+
+    this._syncShadowState();
+
+    return { removed: true, wasActive };
+  }
+
+  refreshModelMaterials() {
+    this.objectInstances.forEach(({ model }) => {
+      this._applyModelMaterials(model);
+    });
 
     if (this._editorPhase === "placing_building" && this.modelWrapper) {
       this.gizmoTool.rebuild(this.modelWrapper);
@@ -528,13 +872,105 @@ export class SceneEngine {
   }
 
   removeModel() {
-    const scene = this.scene;
-    const wrapper = this.modelWrapper;
-    if (!scene || !wrapper) return;
-    scene.remove(wrapper);
-    disposeObjectContent(wrapper);
+    const instanceId = this.activeObjectInstanceId;
+    if (!instanceId) return;
+    this.removeObjectInstance(instanceId);
+  }
+
+  clearObjects() {
+    this.gizmoTool.remove();
+    this.placementControls.deactivate();
+
+    this.objectInstances.forEach(({ wrapper }) => {
+      this.objectsRoot.remove(wrapper);
+      disposeObjectContent(wrapper);
+    });
+    this.objectInstances.clear();
+
+    this.objectAssets.forEach(({ template }) => {
+      disposeObjectContent(template);
+    });
+    this.objectAssets.clear();
+
+    this.activeObjectInstanceId = null;
     this.modelWrapper = null;
     this.rawModel = null;
+    this.modelHeightOffset = 0;
+    this._terrainBaseY = 0;
+    this.setEditorPhase("idle");
+    this._syncShadowState();
+  }
+
+  clearTerrain() {
+    this.tileManager.dispose();
+    this.tileManager.createLoader();
+    this.resetEarthCamera(DEFAULT_HEIGHT);
+  }
+
+  getModelPlacement(instanceId?: string): ModelPlacement | null {
+    const wrapper = instanceId
+      ? this.objectInstances.get(instanceId)?.wrapper ?? null
+      : this.modelWrapper;
+    if (!wrapper) return null;
+
+    return {
+      position: {
+        x: wrapper.position.x,
+        y: wrapper.position.y,
+        z: wrapper.position.z,
+      },
+      rotation: {
+        x: wrapper.rotation.x,
+        y: wrapper.rotation.y,
+        z: wrapper.rotation.z,
+      },
+      scale: {
+        x: wrapper.scale.x,
+        y: wrapper.scale.y,
+        z: wrapper.scale.z,
+      },
+    };
+  }
+
+  applyModelPlacement(placement: ModelPlacement, instanceId?: string) {
+    const wrapper = instanceId
+      ? this.objectInstances.get(instanceId)?.wrapper ?? null
+      : this.modelWrapper;
+    if (!wrapper) return false;
+
+    wrapper.position.set(
+      placement.position.x,
+      placement.position.y,
+      placement.position.z,
+    );
+    wrapper.rotation.set(
+      placement.rotation.x,
+      placement.rotation.y,
+      placement.rotation.z,
+    );
+    wrapper.scale.set(
+      placement.scale.x,
+      placement.scale.y,
+      placement.scale.z,
+    );
+    wrapper.updateMatrixWorld(true);
+
+    if (wrapper === this.modelWrapper) {
+      const tiles = this.tileManager.tiles;
+      const terrainY = tiles
+        ? getTerrainHeightAt(wrapper.position.x, wrapper.position.z, tiles)
+        : null;
+      this._terrainBaseY = terrainY ?? 0;
+      this.modelHeightOffset = wrapper.position.y - this._terrainBaseY;
+    }
+
+    this._refreshSunTracking(wrapper);
+    if (this._editorPhase === "placing_building" && wrapper === this.modelWrapper) {
+      this.gizmoTool.rebuild(wrapper);
+    }
+    this._syncShadowState();
+
+    return true;
   }
 
   snapModelToTerrain() {
@@ -616,7 +1052,7 @@ export class SceneEngine {
   }
 
   /** Apply a saved scene's camera state instantly. */
-  applySceneImmediate(scene: SavedScene, opts?: { skipOverlay?: boolean }) {
+  applySceneImmediate(scene: SavedScene, _opts?: { skipOverlay?: boolean }) {
     const cm = this.cameraManager;
     const perspCamera = cm.perspCamera;
     const orthoCamera = cm.orthoCamera;
@@ -764,7 +1200,7 @@ export class SceneEngine {
     this.composer.render();
 
     const link = document.createElement("a");
-    link.download = `${scene.name.replace(/[^a-z0-9_\-]/gi, "_")}.png`;
+    link.download = `${scene.name.replace(/[^a-z0-9_-]/gi, "_")}.png`;
     link.href = this.renderer.domElement.toDataURL("image/png");
     link.click();
   }
@@ -889,10 +1325,12 @@ export class SceneEngine {
     this.placementControls.deactivate();
     this.cameraManager.dispose();
 
-    if (this.modelWrapper) {
-      this.scene.remove(this.modelWrapper);
-      disposeObjectContent(this.modelWrapper);
-    }
+    this.objectsRoot.clear();
+    this.objectAssets.forEach(({ template }) => {
+      disposeObjectContent(template);
+    });
+    this.objectAssets.clear();
+    this.objectInstances.clear();
     this._hideLowerHemisphere();
     if (this.envTexture) this.envTexture.dispose();
     if ((this as any)._flyState) (this as any)._flyState.active = false;
@@ -943,10 +1381,9 @@ export class SceneEngine {
       this.tileManager.tick(activeCamera);
     }
 
-    const wrapper = this.modelWrapper;
-    if (wrapper && this.sunLight.shadow) {
+    if (this.objectsRoot.children.length > 0 && this.sunLight.shadow) {
       this._refreshSunTracking(
-        wrapper,
+        this.objectsRoot,
         this.renderFeatures.shadowsEnabled &&
           this.renderFeatures.autoShadowFramingEnabled,
       );
@@ -999,18 +1436,17 @@ export class SceneEngine {
     this.renderer.shadowMap.enabled = shadowsEnabled;
     this.sunLight.castShadow = shadowsEnabled;
 
-    const model = this.rawModel;
-    if (model) {
+    this.objectInstances.forEach(({ model }) => {
       model.traverse((child) => {
         const mesh = child as THREE.Mesh;
         if (!mesh.isMesh) return;
         mesh.castShadow = shadowsEnabled;
         mesh.receiveShadow = shadowsEnabled;
       });
-    }
+    });
 
-    if (this.modelWrapper) {
-      this._refreshSunTracking(this.modelWrapper);
+    if (this.objectsRoot.children.length > 0) {
+      this._refreshSunTracking(this.objectsRoot);
     } else {
       this._updateSunLight(new THREE.Vector3());
     }
@@ -1200,6 +1636,8 @@ export class SceneEngine {
       editorPhase: this._editorPhase,
       gizmoHoverType: this.gizmoTool.hoverType,
       flyActive: this.cameraManager.isFlyActive,
+      orbitTool: this.cameraManager.activeOrbitTool,
+      orbitPanning: this.cameraManager.isOrbitPanning,
       fps: this.fps,
     });
   }
