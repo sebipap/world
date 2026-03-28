@@ -1,10 +1,12 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   IconAperture,
+  IconChevronDown,
   IconCubePlus,
   IconDeviceFloppy,
   IconDownload,
   IconDrone,
+  IconFilePlus,
   IconFolderOpen,
   IconHandGrab,
   IconLoader2,
@@ -12,6 +14,7 @@ import {
   IconRotate360,
   IconSettings,
   IconWorld,
+  IconWorldOff,
 } from "@tabler/icons-react";
 
 import {
@@ -28,6 +31,8 @@ type ViewerTopbarProps = {
   flyActive: boolean;
   handToolActive: boolean;
   locationPickerOpen: boolean;
+  worldGeometryLoaded: boolean;
+  worldGeometryVisible: boolean;
   objectsPanelOpen: boolean;
   renderPanelOpen: boolean;
   onPlaceSelect: (lat: number, lng: number, address: string) => void;
@@ -36,9 +41,11 @@ type ViewerTopbarProps = {
   onOpenSettings: () => void;
   onToggleRenderPanel: () => void;
   onToggleLocationPicker: () => void;
+  onToggleWorldGeometry: () => void;
   onDownloadCurrentView: () => void;
   onSaveProject: () => void;
   onLoadProject: () => void;
+  onNewProject: () => void;
   downloadInProgress: boolean;
   saveProjectInProgress: boolean;
   loadProjectInProgress: boolean;
@@ -110,6 +117,8 @@ export function ViewerTopbar({
   flyActive,
   handToolActive,
   locationPickerOpen,
+  worldGeometryLoaded,
+  worldGeometryVisible,
   objectsPanelOpen,
   renderPanelOpen,
   onPlaceSelect,
@@ -118,9 +127,11 @@ export function ViewerTopbar({
   onOpenSettings,
   onToggleRenderPanel,
   onToggleLocationPicker,
+  onToggleWorldGeometry,
   onDownloadCurrentView,
   onSaveProject,
   onLoadProject,
+  onNewProject,
   downloadInProgress,
   saveProjectInProgress,
   loadProjectInProgress,
@@ -129,37 +140,182 @@ export function ViewerTopbar({
   onActivateHand,
   onActivateFly,
 }: ViewerTopbarProps) {
+  const [projectMenuOpen, setProjectMenuOpen] = useState(false);
+  const projectMenuRef = useRef<HTMLDivElement | null>(null);
   const controlsDisabled = wizardStep === "location";
-  const activeItem = locationPickerOpen
-    ? "location"
-    : objectsPanelOpen
-      ? "objects"
-      : renderPanelOpen
-        ? "render"
-        : controlsDisabled
-          ? null
-          : flyActive
-            ? "fly"
-            : handToolActive
-              ? "hand"
-            : "orbit";
+  const projectActionsDisabled = saveProjectInProgress || loadProjectInProgress;
+  const activeItem =
+    !worldGeometryLoaded && locationPickerOpen
+      ? "location"
+      : objectsPanelOpen
+        ? "objects"
+        : renderPanelOpen
+          ? "render"
+          : controlsDisabled
+            ? null
+            : flyActive
+              ? "fly"
+              : handToolActive
+                ? "hand"
+                : "orbit";
+
+  useEffect(() => {
+    if (!projectMenuOpen) return;
+
+    const handlePointerDown = (event: MouseEvent) => {
+      if (!projectMenuRef.current?.contains(event.target as Node)) {
+        setProjectMenuOpen(false);
+      }
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setProjectMenuOpen(false);
+      }
+    };
+
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleEscape);
+
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [projectMenuOpen]);
+
+  const closeProjectMenu = () => {
+    setProjectMenuOpen(false);
+  };
+
+  const runProjectAction = (action: () => void) => {
+    closeProjectMenu();
+    action();
+  };
 
   return (
     <div className="pointer-events-none absolute inset-x-0 top-0 z-30">
       <div className="pointer-events-auto w-full border-b border-border/70 bg-background/95 backdrop-blur-md">
         <div className="flex w-full flex-wrap items-center gap-0.5 px-1 py-0">
+          <div
+            ref={projectMenuRef}
+            className="relative flex items-center gap-0.5 border-r border-border pr-1.5"
+          >
+            <Button
+              type="button"
+              title="Project menu"
+              aria-label="Project menu"
+              aria-haspopup="menu"
+              aria-expanded={projectMenuOpen}
+              onClick={() => setProjectMenuOpen((current) => !current)}
+              size="icon"
+              variant="ghost"
+              className={cn(
+                "relative h-9 w-12 rounded-none border-x-0 border-t-0 border-b-2 border-b-transparent bg-transparent p-0 text-foreground shadow-none hover:bg-accent/60 focus-visible:z-10 flex gap-1",
+                projectMenuOpen &&
+                  "border-b-primary text-primary hover:bg-accent/60",
+              )}
+            >
+              <img
+                src="/logo.png"
+                alt=""
+                className="h-5 w-5 object-contain rounded-[4px] invert border-1 border-gray-300"
+                aria-hidden="true"
+              />
+              <IconChevronDown className="size-3.5" stroke={1.5} />
+            </Button>
+
+            {projectMenuOpen ? (
+              <div
+                role="menu"
+                aria-label="Project menu"
+                className="absolute left-0 top-[calc(100%+8px)] z-20 min-w-44 border border-border bg-background/95 p-1 shadow-lg backdrop-blur-md"
+              >
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-accent/60"
+                  disabled={projectActionsDisabled}
+                  onClick={() => runProjectAction(onNewProject)}
+                >
+                  <IconFilePlus className="size-4" stroke={1.5} />
+                  <span>New project</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-accent/60"
+                  disabled={projectActionsDisabled}
+                  onClick={() => runProjectAction(onSaveProject)}
+                >
+                  {saveProjectInProgress ? (
+                    <IconLoader2 className="size-4 animate-spin" stroke={1.7} />
+                  ) : (
+                    <IconDeviceFloppy className="size-4" stroke={1.5} />
+                  )}
+                  <span>Save project</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-accent/60"
+                  disabled={projectActionsDisabled}
+                  onClick={() => runProjectAction(onLoadProject)}
+                >
+                  {loadProjectInProgress ? (
+                    <IconLoader2 className="size-4 animate-spin" stroke={1.7} />
+                  ) : (
+                    <IconFolderOpen className="size-4" stroke={1.5} />
+                  )}
+                  <span>Open project</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-foreground transition-colors hover:bg-accent/60"
+                  onClick={() => runProjectAction(onOpenSettings)}
+                >
+                  <IconSettings className="size-4" stroke={1.5} />
+                  <span>Settings</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
+
           <div className="relative">
             <TopbarButton
-              label="Toggle location search"
-              title="Location search"
-              active={activeItem === "location"}
+              label={
+                worldGeometryLoaded
+                  ? worldGeometryVisible
+                    ? "Hide world geometry"
+                    : "Show world geometry"
+                  : "Toggle location search"
+              }
+              title={
+                worldGeometryLoaded
+                  ? worldGeometryVisible
+                    ? "Hide world geometry"
+                    : "Show world geometry"
+                  : "Location search"
+              }
+              active={
+                worldGeometryLoaded
+                  ? worldGeometryVisible
+                  : activeItem === "location"
+              }
               tooltipPosition="start"
-              onClick={onToggleLocationPicker}
+              onClick={
+                worldGeometryLoaded
+                  ? onToggleWorldGeometry
+                  : onToggleLocationPicker
+              }
             >
-              <IconWorld className="size-5" stroke={1.4} />
+              {worldGeometryLoaded && worldGeometryVisible ? (
+                <IconWorldOff className="size-5" stroke={1.4} />
+              ) : (
+                <IconWorld className="size-5" stroke={1.4} />
+              )}
             </TopbarButton>
 
-            {locationPickerOpen ? (
+            {!worldGeometryLoaded && locationPickerOpen ? (
               <div className="pointer-events-auto absolute left-0 top-[calc(100%+8px)] z-20 w-[min(360px,calc(100vw-32px))]">
                 <PlacesAutocomplete
                   apiKey={googleApiKey}
@@ -230,40 +386,6 @@ export function ViewerTopbar({
               onClick={onActivateFly}
             >
               <IconDrone className="size-5" stroke={1.4} />
-            </TopbarButton>
-          </div>
-
-          <div className="ml-0.5 flex items-center gap-0.5 border-l border-border pl-1.5">
-            <TopbarButton
-              label={saveProjectInProgress ? "Saving project" : "Save project"}
-              title={saveProjectInProgress ? "Saving project" : "Save project"}
-              onClick={onSaveProject}
-              disabled={saveProjectInProgress || loadProjectInProgress}
-            >
-              {saveProjectInProgress ? (
-                <IconLoader2 className="size-5 animate-spin" stroke={1.7} />
-              ) : (
-                <IconDeviceFloppy className="size-5" stroke={1.4} />
-              )}
-            </TopbarButton>
-            <TopbarButton
-              label={loadProjectInProgress ? "Loading project" : "Load project"}
-              title={loadProjectInProgress ? "Loading project" : "Load project"}
-              onClick={onLoadProject}
-              disabled={saveProjectInProgress || loadProjectInProgress}
-            >
-              {loadProjectInProgress ? (
-                <IconLoader2 className="size-5 animate-spin" stroke={1.7} />
-              ) : (
-                <IconFolderOpen className="size-5" stroke={1.4} />
-              )}
-            </TopbarButton>
-            <TopbarButton
-              label="Open settings"
-              title="Open settings"
-              onClick={onOpenSettings}
-            >
-              <IconSettings className="size-5" stroke={1.4} />
             </TopbarButton>
           </div>
 

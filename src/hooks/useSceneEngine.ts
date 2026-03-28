@@ -31,6 +31,8 @@ export function useSceneEngine(opts: {
     flyActive: false,
     orbitTool: "orbit",
     orbitPanning: false,
+    worldGeometryLoaded: false,
+    worldGeometryVisible: false,
     fps: 0,
   });
 

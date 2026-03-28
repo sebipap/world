@@ -114,6 +114,73 @@ class TileLoader {
 
     }
 
+    /**
+     * Process ALL pending ready items and launch all possible downloads
+     * in one call.  Downloads are sorted center-first: JSON tilesets get
+     * absolute priority (they unblock tree expansion), then mesh tiles
+     * ordered by distance from centre so nearby high-res tiles finish first.
+     */
+    flush() {
+        // Prune stale entries and partition: jsons first, then meshes by distance
+        const jsons = [];
+        const meshes = [];
+        for (let i = this.downloads.length - 1; i >= 0; i--) {
+            const dl = this.downloads[i];
+            if (!dl.shouldDoDownload()) {
+                this.downloads.splice(i, 1);
+                continue;
+            }
+            this.downloads.splice(i, 1);
+            if (!dl.distanceFunction) {
+                jsons.push(dl);           // tileset.json — no distance, top priority
+            } else {
+                dl._dist = dl.distanceFunction();
+                meshes.push(dl);
+            }
+        }
+
+        // Sort meshes nearest-first
+        meshes.sort((a, b) => a._dist - b._dist);
+
+        // Launch jsons first (they unblock tree expansion), then nearest meshes
+        const sorted = jsons.concat(meshes);
+        for (let i = 0; i < sorted.length; i++) {
+            if (concurrentDownloads >= this.downloadParallelism) {
+                // Put remaining back for next flush
+                for (let j = i; j < sorted.length; j++) {
+                    this.downloads.push(sorted[j]);
+                }
+                break;
+            }
+            sorted[i].doDownload();
+        }
+
+        // Process ALL ready meshes in one pass
+        const allReady = this.nextReady.concat(this.ready);
+        this.nextReady.length = 0;
+        this.ready.length = 0;
+
+        for (let i = 0; i < allReady.length; i++) {
+            const data = allReady[i];
+            if (!data) continue;
+            const cache = data[0];
+            const register = data[1];
+            const key = data[2];
+            const mesh = cache.get(key);
+
+            if (!!mesh && !!register[key]) {
+                const tiles = Object.keys(register[key]);
+                for (let j = 0; j < tiles.length; j++) {
+                    const callback = register[key][tiles[j]];
+                    if (!!callback) {
+                        cache.put(key, callback(mesh));
+                        register[key][tiles[j]] = null;
+                    }
+                }
+            }
+        }
+    }
+
 
     _scheduleDownload(f) {
         this.downloads.unshift(f);

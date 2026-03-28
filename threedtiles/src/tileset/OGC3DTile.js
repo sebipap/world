@@ -1161,7 +1161,7 @@ class OGC3DTile extends THREE.Object3D {
         this._computeMetricRecursive(camera, frustum);
         this._updateNodeVisibilityImmediate();
         this._expandTreeImmediate(camera);
-        this.shouldBeVisible = this.metric > 0 ? true : !!this.loadOutsideView;
+        this.shouldBeVisible = this.metric > 0 ? true : (this.staticLoadMode ? false : !!this.loadOutsideView);
         this._shouldBeVisibleUpdateImmediate();
         this._trimTreeImmediate();
         this._loadMeshImmediate();
@@ -1171,6 +1171,7 @@ class OGC3DTile extends THREE.Object3D {
 
 
     _statsImmediate(maxLOD, numTiles, percentageLoaded, numTilesRendered) {
+        if (this.staticLoadMode && this.metric < 0 && this.hasMeshContent) return;
         maxLOD[0] = Math.max(maxLOD[0], this.level);
         if (this.shouldBeVisible || !!this.materialVisibility) {
             numTiles[0]++;
@@ -1202,6 +1203,7 @@ class OGC3DTile extends THREE.Object3D {
     _trimTreeImmediate() {
         const self = this;
         if (self.metric == undefined) return;
+        if (self.staticLoadMode && self.metric < 0 && self.hasMeshContent) return;
 
         if (self.hasMeshContent && ((self.shouldBeVisible && self.materialVisibility))) {
             if (self.splatsMesh && !self.splatsReady) {
@@ -1246,7 +1248,7 @@ class OGC3DTile extends THREE.Object3D {
                 })
             }
         } else {
-            if (!self.loadOutsideView && self.metric < 0) {
+            if ((!self.loadOutsideView || self.staticLoadMode) && self.metric < 0) {
                 self._changeContentVisibility(false);
                 if (self.meshContent.length > 0) self._disposeMeshContent();
                 self.childrenTiles.forEach(child => {
@@ -1313,7 +1315,9 @@ class OGC3DTile extends THREE.Object3D {
             self.shouldBeVisible = false;
         }
         else if (self.metric < 0) {
-            self.shouldBeVisible = !!self.loadOutsideView;
+            // In static-load mode, negative metric means beyond the load
+            // radius — never load regardless of loadOutsideView.
+            self.shouldBeVisible = self.staticLoadMode ? false : !!self.loadOutsideView;
             self.childrenTiles.forEach(child => {
                 child._setShouldNotBeVisibleRecursive();
             });
@@ -1353,6 +1357,9 @@ class OGC3DTile extends THREE.Object3D {
     }
     _loadMeshImmediate() {
         const self = this;
+        // Skip entire subtree when beyond static-load radius
+        if (self.staticLoadMode && self.metric < 0 && self.hasMeshContent) return;
+
         if (!self.hasMeshContent) {
             self.childrenTiles.forEach(child => {
                 child._loadMeshImmediate();
@@ -1383,14 +1390,19 @@ class OGC3DTile extends THREE.Object3D {
         if (!!self.boundingVolume && !!self.geometricError) {
             self.metric = self._calculateUpdateMetric(camera, frustum);
         }
+        // In static-load mode, skip the entire subtree when this tile is
+        // beyond the load radius (metric == -1) — no children can be closer.
+        if (self.staticLoadMode && self.metric < 0 && self.hasMeshContent) return;
+
         self.childrenTiles.forEach(child => child._computeMetricRecursive(camera, frustum));
-
-
     }
 
 
     _expandTreeImmediate(camera) {
         const self = this;
+
+        // Skip entire subtree when beyond static-load radius
+        if (self.staticLoadMode && self.metric < 0 && self.hasMeshContent) return;
 
         if (!self.hasUnloadedJSONContent) {
             if (!self.hasMeshContent) {
@@ -2212,8 +2224,9 @@ class OGC3DTile extends THREE.Object3D {
                 return Number.MAX_VALUE;
             }
 
-            // Beyond the load radius – don't refine
-            if (distance > this.staticLoadRadius) return Number.MAX_VALUE;
+            // Beyond the load radius – treat as outside view (negative metric)
+            // so the tile is neither loaded nor refined
+            if (distance > this.staticLoadRadius) return -1;
 
             // Apply step-based quality multiplier: further = higher multiplier
             // = larger metric = less refinement = lower quality

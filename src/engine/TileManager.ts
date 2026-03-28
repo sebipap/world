@@ -269,6 +269,7 @@ export class TileManager extends EventTarget {
   private stableTimestamp: number | null = null;
   private lastTileCount = 0;
   private infoThrottleRef = 0;
+  private loadLoopTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(opts: TileManagerOptions) {
     super();
@@ -303,13 +304,20 @@ export class TileManager extends EventTarget {
 
   /**
    * Create the Google 3D Tiles object and position it at the given lat/lon.
-   * Starts static-load mode immediately.
+   * Starts a tight loading loop that pumps tile updates as fast as possible
+   * instead of waiting for requestAnimationFrame.
    */
-  init(lat: number, lon: number, earthDetail: number) {
+  init(lat: number, lon: number, earthDetail: number, camera: THREE.Camera) {
     const { apiKey, renderer, scene, onEarthInfoChange, onLoadPhaseChange, onLoadProgressChange } = this.opts;
 
     if (!this.loader) {
       throw new Error("TileManager.createLoader() must be called first");
+    }
+
+    // Stop any previous loading loop
+    if (this.loadLoopTimer !== null) {
+      clearTimeout(this.loadLoopTimer);
+      this.loadLoopTimer = null;
     }
 
     if (!this.tiles) {
@@ -322,6 +330,7 @@ export class TileManager extends EventTarget {
         renderer,
         displayCopyright: true,
         static: false,
+        loadingStrategy: "IMMEDIATE",
       });
       scene.add(tiles);
       this.tiles = tiles;
@@ -351,6 +360,11 @@ export class TileManager extends EventTarget {
     onLoadProgressChange(0);
     onLoadPhaseChange("loading");
     this.phase = "loading";
+
+    // Start tight loading loop — pumps tile updates via setTimeout(0)
+    // instead of once per animation frame, so tree expansion and mesh
+    // batch processing run as fast as the event loop allows.
+    this._startLoadingLoop(camera);
   }
 
   /** Apply earth transform without initialising static-load (re-navigate). */
@@ -384,83 +398,121 @@ export class TileManager extends EventTarget {
   }
 
   /**
-   * Called every animation frame.  Returns `true` once tiles are frozen so
-   * callers can proceed to the terrain step.
+   * Tight loading loop that runs via setTimeout(0).
+   * Pumps loader.update() + tiles.update() as fast as the event loop allows
+   * instead of once per animation frame.  Freezes tiles when stable.
+   */
+  private _startLoadingLoop(camera: THREE.Camera) {
+    const { tiles, loader } = this;
+    if (!tiles || !loader) return;
+
+    const { onEarthInfoChange, onLoadPhaseChange, onLoadProgressChange, onFrozen } = this.opts;
+
+    // Each setTimeout(0) has ~4ms browser-imposed delay.  Run multiple
+    // pump cycles per task to amortise that cost — yield only when we've
+    // spent enough time to keep the UI responsive.
+    const BUDGET_MS = 50; // yield to the browser every 50ms
+
+    const task = () => {
+      if (this.phase !== "loading") return;
+
+      const deadline = performance.now() + BUDGET_MS;
+
+      while (this.phase === "loading" && performance.now() < deadline) {
+        loader.flush();
+        const info = tiles.update(camera);
+        loader.flush();
+        this.terrainProfiler?.updateStats(info);
+
+        const nowMs = performance.now();
+        const loaded = info?.numTilesLoaded ?? 0;
+        const pct = info?.percentageLoaded ?? 0;
+
+        // Throttle UI progress updates
+        if (nowMs - this.infoThrottleRef > 200) {
+          this.infoThrottleRef = nowMs;
+          onLoadProgressChange(Math.round(pct * 100));
+        }
+
+        // Stability check — freeze when no new tiles for N seconds and >=98% loaded
+        if (loaded !== this.lastTileCount) {
+          this.lastTileCount = loaded;
+          this.stableTimestamp = nowMs;
+        } else if (this.stableTimestamp !== null) {
+          const stableSec = (nowMs - this.stableTimestamp) / 1000;
+          if (
+            stableSec >= STATIC_LOAD_STABLE_SECONDS &&
+            loaded > 0 &&
+            pct >= 0.98
+          ) {
+            tiles.freeze();
+            this.phase = "frozen";
+            this.loadLoopTimer = null;
+            this.terrainProfiler?.markFrozen();
+            onLoadPhaseChange("frozen");
+            onLoadProgressChange(100);
+
+            const terrainY = getTerrainHeightAt(0, 0, tiles);
+            const autoHeight = (terrainY ?? 0) + AUTO_CAMERA_OFFSET;
+            onFrozen(terrainY ?? 0, autoHeight);
+            onEarthInfoChange({ altitude: `${Math.round(autoHeight)} m` });
+            return; // stop the loop
+          }
+        }
+      }
+
+      this.loadLoopTimer = setTimeout(task, 0);
+    };
+
+    task();
+  }
+
+  /**
+   * Called every animation frame.  During loading phase this is a no-op
+   * because the tight loading loop handles everything.  After freezing,
+   * nothing to do either.
    */
   tick(tileCamera: THREE.Camera): boolean {
     const { tiles, loader } = this;
     if (!tiles || !loader) return false;
 
-    const { onEarthInfoChange, onLoadPhaseChange, onLoadProgressChange, onFrozen } = this.opts;
-    const phase = this.phase;
+    // Loading is handled by _startLoadingLoop, frozen means done
+    if (this.phase === "loading" || this.phase === "frozen") return false;
 
+    // Streaming phase (kept for completeness, not used in static-load flow)
+    const { onEarthInfoChange } = this.opts;
     loader.update();
+    const info = tiles.update(tileCamera);
+    this.terrainProfiler?.updateStats(info);
+    const now = performance.now();
+    if (now - this.infoThrottleRef > 250) {
+      this.infoThrottleRef = now;
+      const vendors = getOGC3DTilesCopyrightInfo();
+      const tilesText = info
+        ? Object.entries(info)
+            .filter(([k]) => k.toLowerCase().includes("tiles"))
+            .map(
+              ([k, v]) =>
+                `${k}: ${typeof v === "number" ? Math.round(v) : v}`,
+            )
+            .join(", ") || "Streaming"
+        : "Streaming";
 
-    if (phase === "streaming") {
-      const info = tiles.update(tileCamera);
-      this.terrainProfiler?.updateStats(info);
-      const now = performance.now();
-      if (now - this.infoThrottleRef > 250) {
-        this.infoThrottleRef = now;
-        const vendors = getOGC3DTilesCopyrightInfo();
-        const tilesText = info
-          ? Object.entries(info)
-              .filter(([k]) => k.toLowerCase().includes("tiles"))
-              .map(
-                ([k, v]) =>
-                  `${k}: ${typeof v === "number" ? Math.round(v) : v}`,
-              )
-              .join(", ") || "Streaming"
-          : "Streaming";
-
-        onEarthInfoChange({
-          altitude: `${Math.round(tileCamera.position.length())} m`,
-          tiles: tilesText,
-          copyright: vendors.join(" | "),
-        });
-      }
-    } else if (phase === "loading") {
-      const info = tiles.update(tileCamera);
-      this.terrainProfiler?.updateStats(info);
-      const nowMs = performance.now();
-      const loaded = info?.numTilesLoaded ?? 0;
-      const pct = info?.percentageLoaded ?? 0;
-
-      if (nowMs - this.infoThrottleRef > 200) {
-        this.infoThrottleRef = nowMs;
-        onLoadProgressChange(Math.round(pct * 100));
-      }
-
-      if (loaded !== this.lastTileCount) {
-        this.lastTileCount = loaded;
-        this.stableTimestamp = nowMs;
-      } else if (this.stableTimestamp !== null) {
-        const stableSec = (nowMs - this.stableTimestamp) / 1000;
-        if (
-          stableSec >= STATIC_LOAD_STABLE_SECONDS &&
-          loaded > 0 &&
-          pct >= 0.98
-        ) {
-          tiles.freeze();
-          this.phase = "frozen";
-          this.terrainProfiler?.markFrozen();
-          onLoadPhaseChange("frozen");
-          onLoadProgressChange(100);
-
-          const terrainY = getTerrainHeightAt(0, 0, tiles);
-          const autoHeight = (terrainY ?? 0) + AUTO_CAMERA_OFFSET;
-          onFrozen(terrainY ?? 0, autoHeight);
-          onEarthInfoChange({ altitude: `${Math.round(autoHeight)} m` });
-          return true;
-        }
-      }
+      onEarthInfoChange({
+        altitude: `${Math.round(tileCamera.position.length())} m`,
+        tiles: tilesText,
+        copyright: vendors.join(" | "),
+      });
     }
-    // "frozen": just finish pending downloads, no tile update
 
     return false;
   }
 
   dispose() {
+    if (this.loadLoopTimer !== null) {
+      clearTimeout(this.loadLoopTimer);
+      this.loadLoopTimer = null;
+    }
     if (this.tiles) {
       this.opts.scene.remove(this.tiles);
       this.tiles.dispose();

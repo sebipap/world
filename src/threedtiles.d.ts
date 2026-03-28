@@ -30,6 +30,7 @@ declare module "../threedtiles/src/tileset/TileLoader.js" {
   export class TileLoader {
     constructor(options: Record<string, unknown>);
     update(): void;
+    flush(): void;
     dispose(): void;
   }
 }

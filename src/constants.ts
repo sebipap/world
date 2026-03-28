@@ -25,12 +25,12 @@ export const DEG2RAD = Math.PI / 180;
 export const ORTHO_CAMERA_HEIGHT = 8_000;
 export const RAYCASTER_FAR = 100_000;
 export const FLY_LOOK_SENSITIVITY = 0.004;
-export const TILE_DOWNLOAD_CONCURRENCY = 32;
+export const TILE_DOWNLOAD_CONCURRENCY = 1000;
 export const TILE_REQUEST_TIMEOUT_MS = 8_000;
 export const PLACEMENT_CAMERA_HEIGHT = 250;
 
 /* ── Static terrain loading ─────────────────────────────────── */
-export const STATIC_LOAD_RADIUS = 15_000; // metres – max distance from centre to load tiles
+export const STATIC_LOAD_RADIUS = 15_000; // metres – max distance from centre
 export const STATIC_TILE_CACHE_SIZE = 1_000; // LRU cache slots for static mode
 
 /**
@@ -39,15 +39,19 @@ export const STATIC_TILE_CACHE_SIZE = 1_000; // LRU cache slots for static mode
  * multiplier that artificially inflates the perceived distance in the
  * screen-space-error formula.  Higher multiplier → less refinement → lower
  * quality.  Entries MUST be sorted by ascending distance.
+ *
+ * Exponential falloff: full quality within 90m, then quality drops
+ * exponentially with distance.
  */
 export const STATIC_QUALITY_PROFILE = [
   { distance: 0, multiplier: 0.85 },
-  { distance: 75, multiplier: 1.0 },
-  { distance: 200, multiplier: 2.0 },
-  { distance: 500, multiplier: 4.0 },
-  { distance: 1500, multiplier: 12.0 },
-  { distance: 4000, multiplier: 35.0 },
-  { distance: 8000, multiplier: 60.0 },
+  { distance: 90, multiplier: 0.85 },
+  { distance: 200, multiplier: 3 },
+  { distance: 500, multiplier: 10 },
+  { distance: 1000, multiplier: 30 },
+  { distance: 2500, multiplier: 100 },
+  { distance: 5000, multiplier: 300 },
+  { distance: 10000, multiplier: 1000 },
 ] as const;
 
 /** How many seconds of no-new-tiles before we declare loading complete */

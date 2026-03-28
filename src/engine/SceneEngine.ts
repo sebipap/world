@@ -116,6 +116,8 @@ export type SceneEngineState = {
   flyActive: boolean;
   orbitTool: OrbitTool;
   orbitPanning: boolean;
+  worldGeometryLoaded: boolean;
+  worldGeometryVisible: boolean;
   fps: number;
 };
 
@@ -394,6 +396,7 @@ export class SceneEngine {
         opts.onFrozen(terrainY, autoHeight);
       },
     });
+    this.tileManager.addEventListener("tilesCreated", () => this._emitState());
 
     // ── Pointer events ───────────────────────────────────────────────────
     this._bindPointerEvents();
@@ -428,6 +431,22 @@ export class SceneEngine {
 
   setEarthDetail(multiplier: number) {
     this.tileManager.setGeometricErrorMultiplier(multiplier);
+  }
+
+  setWorldGeometryVisible(visible: boolean) {
+    const tiles = this.tileManager.tiles;
+    if (!tiles || tiles.visible === visible) return false;
+    tiles.visible = visible;
+    this._emitState();
+    return true;
+  }
+
+  toggleWorldGeometryVisibility() {
+    const tiles = this.tileManager.tiles;
+    if (!tiles) return false;
+    tiles.visible = !tiles.visible;
+    this._emitState();
+    return tiles.visible;
   }
 
   applyRenderFeatureSettings(opts: RenderFeatureSettings) {
@@ -905,6 +924,7 @@ export class SceneEngine {
     this.tileManager.dispose();
     this.tileManager.createLoader();
     this.resetEarthCamera(DEFAULT_HEIGHT);
+    this._emitState();
   }
 
   getModelPlacement(instanceId?: string): ModelPlacement | null {
@@ -1032,6 +1052,20 @@ export class SceneEngine {
     cm.updatePerspClipPlanes({ target: controls.target });
     controls.minDistance = 5;
     controls.maxDistance = 500000;
+    controls.minPolarAngle = 0;
+    controls.maxPolarAngle = Math.PI / 2;
+    controls.update();
+  }
+
+  /** Top-down bird's eye camera for the loading phase. */
+  setTopDownCamera(height: number) {
+    const cm = this.cameraManager;
+    const camera = cm.perspCamera;
+    const controls = (cm as any).controls as OrbitControls;
+    // Straight above looking down — tiny Z offset to avoid gimbal lock
+    camera.position.set(0, height, 0.01);
+    controls.target.set(0, 0, 0);
+    cm.updatePerspClipPlanes({ target: controls.target });
     controls.minPolarAngle = 0;
     controls.maxPolarAngle = Math.PI / 2;
     controls.update();
@@ -1638,6 +1672,8 @@ export class SceneEngine {
       flyActive: this.cameraManager.isFlyActive,
       orbitTool: this.cameraManager.activeOrbitTool,
       orbitPanning: this.cameraManager.isOrbitPanning,
+      worldGeometryLoaded: !!this.tileManager.tiles,
+      worldGeometryVisible: this.tileManager.tiles?.visible ?? false,
       fps: this.fps,
     });
   }
